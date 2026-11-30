@@ -13,7 +13,7 @@ The native service uses Axum and Tokio on loopback port 8000 by default, one reu
 | Rust test suite | 9 passed on Linux |
 | Locked release build | Passed on Linux |
 | HTTP contract and mock Ollama | Passed for authentication, UUID rejection status, bounded DB failure, health, model lookup and structured transport options |
-| Disposable PostgreSQL and Python parity | Seven matching HTTP status and JSON comparisons using the supplied schema, including a persisted report with a microsecond timestamp and missing report and work-order cases |
+| Disposable PostgreSQL and Python parity | Eight matching HTTP status and JSON comparisons using the supplied schema, including populated report and completion status responses, microsecond timestamps, missing records, and rejected authentication |
 | API tests | 136 passed, 12 skipped by the suite |
 | Worker tests | 44 passed, 3 skipped by the suite |
 | Web admin tests | 216 passed |
@@ -22,7 +22,7 @@ The native service uses Axum and Tokio on loopback port 8000 by default, one reu
 | Queue concurrency and attempt fencing | Pending native queue consumers |
 | Real Qwen benchmark and model parity | Pending native inference workflows |
 
-The HTTP parity sample used PostgreSQL with a UTC session setting. A successful populated completion-status response and exact malformed-UUID error-body parity remain unverified. SQLx uses UTC for returned timestamps, so an existing non-UTC PostgreSQL session can produce a different offset string in Python. PostgreSQL URI configuration is supported in this increment. Libpq keyword DSNs and TLS against a configured production-equivalent certificate chain are unverified.
+The HTTP parity sample used PostgreSQL with a UTC session setting. Exact malformed-UUID error-body parity remains unverified. The populated completion fixture isolated status serialization from work-order lifecycle triggers. SQLx uses UTC for returned timestamps, so an existing non-UTC PostgreSQL session can produce a different offset string in Python. PostgreSQL URI configuration is supported in this increment. Libpq keyword DSNs and TLS against a configured production-equivalent certificate chain are unverified.
 
 ## Remaining production scope
 
