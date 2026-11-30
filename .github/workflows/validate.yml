@@ -1,0 +1,33 @@
+name: Rust validation
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  validate:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Windows startup smoke test
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:SEEFIX_RUST_DEVELOPMENT_ONLY = '1'
+          $env:SEEFIX_REQUIRE_API_KEY = 'false'
+          $env:DATABASE_URL = 'postgresql://localhost:1/seefix_test?sslmode=disable'
+          $env:SEEFIX_OLLAMA_BASE_URL = 'http://127.0.0.1:1'
+          $agent = Start-Process -FilePath '.\target\release\seefix-agents-rust.exe' -PassThru
+          try {
+            for ($i = 0; $i -lt 20; $i++) {
+              if ($agent.HasExited) { throw "Rust process exited with code $($agent.ExitCode)" }
+              try { $health = Invoke-RestMethod 'http://127.0.0.1:8000/health' -TimeoutSec 2; break } catch { Start-Sleep -Milliseconds 500 }
+            }
+            if ($health.status -ne 'degraded') { throw 'Expected diagnostics health response' }
+          } finally {
+            if (!$agent.HasExited) { Stop-Process -Id $agent.Id }
+          }

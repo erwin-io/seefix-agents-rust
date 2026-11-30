@@ -1,30 +1,102 @@
-use axum::{extract::State, routing::get, Json, Router};
-use seefix_agents_rust::ollama::Ollama;
-use serde_json::{json, Value};
-use sqlx::postgres::PgPoolOptions;
-use std::{sync::Arc, time::Duration};
-struct App { db: sqlx::PgPool, ollama: Ollama }
-async fn health(State(s): State<Arc<App>>) -> Json<Value> {
-    let (db, (reachable, available)) = tokio::join!(
-        tokio::time::timeout(Duration::from_secs(5), sqlx::query("SELECT 1").execute(&s.db)), s.ollama.ping());
-    Json(json!({"status":"degraded","components":{
-        "database":{"reachable":matches!(db,Ok(Ok(_)))},
-        "ollama":{"reachable":reachable,"modelAvailable":available,"model":s.ollama.model},
-        "reportWorker":{"running":false},"draftWorker":{"running":false},
-        "reassessmentWorker":{"running":false},"completionWorker":{"running":false},
-        "workflowMonitor":{"enabled":true,"running":false}
-    }}))
+use seefix_agents_rust::{
+    http::{router, App},
+    ollama::Ollama,
+};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use std::{env, sync::Arc, time::Duration};
+
+fn setting(name: &str, default: &str) -> String {
+    env::var(name)
+        .unwrap_or_else(|_| default.to_owned())
+        .trim()
+        .to_owned()
 }
+
+fn enabled(name: &str) -> bool {
+    matches!(
+        setting(name, "true").to_ascii_lowercase().as_str(),
+        "true" | "1" | "yes" | "y" | "on"
+    )
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     dotenvy::dotenv().ok();
-    if std::env::var("SEEFIX_RUST_DEVELOPMENT_ONLY").as_deref()!=Ok("1") {
-        return Err("Incomplete migration: set SEEFIX_RUST_DEVELOPMENT_ONLY=1 for diagnostic mode only".into());
+    if env::var("SEEFIX_RUST_DEVELOPMENT_ONLY").as_deref() != Ok("1") {
+        return Err(
+            "Incomplete migration: set SEEFIX_RUST_DEVELOPMENT_ONLY=1 for diagnostic mode only"
+                .into(),
+        );
     }
-    let db = PgPoolOptions::new().max_connections(4).acquire_timeout(Duration::from_secs(5)).connect_lazy(&std::env::var("DATABASE_URL")?)?;
-    let ollama = Ollama::new(std::env::var("SEEFIX_OLLAMA_BASE_URL").unwrap_or_else(|_|"http://127.0.0.1:11434".into()),std::env::var("SEEFIX_OLLAMA_MODEL").unwrap_or_else(|_|"qwen3-vl:2b-instruct-q4_K_M".into()),1,Duration::from_secs(180))?;
-    let app = Router::new().route("/",get(||async{Json(json!({"service":"seefix-agents-rust","status":"development-only"}))})).route("/health",get(health)).with_state(Arc::new(App{db,ollama}));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:8001").await?;
-    axum::serve(listener,app).with_graceful_shutdown(async { let _=tokio::signal::ctrl_c().await; }).await?;
+
+    let api_key = setting("SEEFIX_AGENT_API_KEY", "");
+    let require_api_key = enabled("SEEFIX_REQUIRE_API_KEY");
+    if require_api_key && api_key.is_empty() {
+        return Err("SEEFIX_AGENT_API_KEY is required when authentication is enabled".into());
+    }
+
+    let database_url = setting("DATABASE_URL", "");
+    let parsed_url = url::Url::parse(&database_url).map_err(|_| "Invalid DATABASE_URL")?;
+    let dsn_option = |name: &str| {
+        parsed_url
+            .query_pairs()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.into_owned())
+    };
+    let mut db_options: PgConnectOptions =
+        database_url.parse().map_err(|_| "Invalid DATABASE_URL")?;
+    if dsn_option("sslmode").is_none() {
+        db_options = db_options.ssl_mode(
+            setting("SEEFIX_DATABASE_SSLMODE", "prefer")
+                .to_ascii_lowercase()
+                .parse()
+                .map_err(|_| "Invalid SEEFIX_DATABASE_SSLMODE")?,
+        );
+    }
+    let root_certificate = setting("SEEFIX_DATABASE_SSLROOTCERT", "");
+    if dsn_option("sslrootcert").is_none() && !root_certificate.is_empty() {
+        db_options = db_options.ssl_root_cert(root_certificate);
+    }
+    if dsn_option("application_name").is_none() {
+        db_options = db_options.application_name(&setting(
+            "SEEFIX_DATABASE_APPLICATION_NAME",
+            "seefix-agents",
+        ));
+    }
+    let connection_timeout = dsn_option("connect_timeout")
+        .unwrap_or_else(|| setting("SEEFIX_DATABASE_CONNECT_TIMEOUT_SECONDS", "10"))
+        .parse::<u64>()?;
+    let db = PgPoolOptions::new()
+        .max_connections(4)
+        .acquire_timeout(Duration::from_secs(connection_timeout.max(1)))
+        .connect_lazy_with(db_options);
+
+    let ollama = Ollama::new(
+        setting("SEEFIX_OLLAMA_BASE_URL", "http://127.0.0.1:11434"),
+        setting("SEEFIX_OLLAMA_MODEL", "qwen3-vl:2b-instruct-q4_K_M"),
+        setting("SEEFIX_INFERENCE_SLOTS", "1").parse()?,
+        Duration::from_secs(setting("SEEFIX_REQUEST_TIMEOUT_SECONDS", "180").parse()?),
+    )?;
+    let app = router(App {
+        db,
+        ollama: Arc::new(ollama),
+        api_key: require_api_key.then_some(api_key),
+        monitor_enabled: enabled("SEEFIX_WORKFLOW_MONITOR_ENABLED"),
+    });
+
+    let listener = tokio::net::TcpListener::bind((
+        "127.0.0.1",
+        setting("SEEFIX_RUST_PORT", "8000").parse::<u16>()?,
+    ))
+    .await?;
+    eprintln!(
+        "SEEFIX Rust diagnostics listening on {}",
+        listener.local_addr()?
+    );
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
     Ok(())
 }

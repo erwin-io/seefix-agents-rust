@@ -1,6 +1,11 @@
 use serde::Serialize;
 #[derive(Clone, Copy)]
-pub enum Urgency { Low, Medium, High, Critical }
+pub enum Urgency {
+    Low,
+    Medium,
+    High,
+    Critical,
+}
 #[derive(Serialize, Debug, PartialEq, Eq)]
 pub struct PriorityBreakdown {
     pub urgency_points: u32,
@@ -18,28 +23,100 @@ pub struct Context {
     pub verification_threshold: u32,
 }
 impl Default for Context {
-    fn default() -> Self { Self { recurrence_count: 0, verification_count: 0, age_days: 0.0, recurrence_threshold: 2, verification_threshold: 2 } }
+    fn default() -> Self {
+        Self {
+            recurrence_count: 0,
+            verification_count: 0,
+            age_days: 0.0,
+            recurrence_threshold: 2,
+            verification_threshold: 2,
+        }
+    }
 }
 pub fn calculate(urgency: Urgency, public: bool, c: &Context) -> PriorityBreakdown {
-    let urgency_points = match urgency { Urgency::Low => 25, Urgency::Medium => 50, Urgency::High => 75, Urgency::Critical => 100 };
-    let recurrence_points = if c.recurrence_count >= c.recurrence_threshold {15} else {0};
-    let verification_points = if c.verification_count >= c.verification_threshold {10} else {0};
-    let age_points = if c.age_days > 7.0 {20} else if c.age_days > 3.0 {10} else {0};
-    let public_exposure_points = if public {10} else {0};
-    PriorityBreakdown { urgency_points, recurrence_points, verification_points, age_points, public_exposure_points, total: urgency_points + recurrence_points + verification_points + age_points + public_exposure_points }
+    let urgency_points = match urgency {
+        Urgency::Low => 25,
+        Urgency::Medium => 50,
+        Urgency::High => 75,
+        Urgency::Critical => 100,
+    };
+    let recurrence_points = if c.recurrence_count >= c.recurrence_threshold {
+        15
+    } else {
+        0
+    };
+    let verification_points = if c.verification_count >= c.verification_threshold {
+        10
+    } else {
+        0
+    };
+    let age_points = if c.age_days > 7.0 {
+        20
+    } else if c.age_days > 3.0 {
+        10
+    } else {
+        0
+    };
+    let public_exposure_points = if public { 10 } else { 0 };
+    PriorityBreakdown {
+        urgency_points,
+        recurrence_points,
+        verification_points,
+        age_points,
+        public_exposure_points,
+        total: urgency_points
+            + recurrence_points
+            + verification_points
+            + age_points
+            + public_exposure_points,
+    }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test] fn boundaries() {
-        for (age, expected) in [(3.0,0),(3.01,10),(7.0,10),(7.01,20)] {
-            assert_eq!(calculate(Urgency::Low,false,&Context { age_days:age,..Default::default() }).age_points,expected);
+    #[test]
+    fn boundaries() {
+        for (age, expected) in [(3.0, 0), (3.01, 10), (7.0, 10), (7.01, 20)] {
+            assert_eq!(
+                calculate(
+                    Urgency::Low,
+                    false,
+                    &Context {
+                        age_days: age,
+                        ..Default::default()
+                    }
+                )
+                .age_points,
+                expected
+            );
         }
     }
-    #[test] fn uncapped() {
-        assert_eq!(calculate(Urgency::Critical,true,&Context { age_days:8.0, recurrence_count:2, verification_count:2,..Default::default() }).total,155);
+    #[test]
+    fn uncapped() {
+        assert_eq!(
+            calculate(
+                Urgency::Critical,
+                true,
+                &Context {
+                    age_days: 8.0,
+                    recurrence_count: 2,
+                    verification_count: 2,
+                    ..Default::default()
+                }
+            )
+            .total,
+            155
+        );
     }
-    #[test] fn urgency() {
-        for (u,n) in [(Urgency::Low,25),(Urgency::Medium,50),(Urgency::High,75),(Urgency::Critical,100)] { assert_eq!(calculate(u,false,&Context::default()).total,n); }
+    #[test]
+    fn urgency() {
+        for (u, n) in [
+            (Urgency::Low, 25),
+            (Urgency::Medium, 50),
+            (Urgency::High, 75),
+            (Urgency::Critical, 100),
+        ] {
+            assert_eq!(calculate(u, false, &Context::default()).total, n);
+        }
     }
 }
