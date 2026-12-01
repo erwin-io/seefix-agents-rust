@@ -60,6 +60,7 @@ async fn procurement_preview_and_monitor_transactions() {
         allow_workflow_writes: true,
         monitor_task: None,
         completion_worker: None,
+        report_workers: None,
         assistant: Default::default(),
         model_output_tokens: 768,
         procurement: Default::default(),

@@ -31,6 +31,7 @@ fn app(url: &str, key: Option<&str>) -> axum::Router {
         allow_workflow_writes: false,
         monitor_task: None,
         completion_worker: None,
+        report_workers: None,
         assistant: Default::default(),
         model_output_tokens: 768,
         procurement: Default::default(),
@@ -308,4 +309,21 @@ async fn corrective_ollama_retry_sends_only_text_on_retry() {
     server.abort();
     assert_eq!(result, "visible evidence");
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn report_write_routes_require_auth_and_enabled_workers() {
+    let id = "00000000-0000-4000-8000-000000000001";
+    for route in ["process", "maintenance-request/generate"] {
+        let path = format!("/api/reports/{id}/{route}");
+        let app = app("http://127.0.0.1:1", Some("fixture-key"));
+        assert_eq!(
+            post_json(app.clone(), &path, Value::Null, "wrong").await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            post_json(app, &path, Value::Null, "fixture-key").await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
 }

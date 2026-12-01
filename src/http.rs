@@ -23,6 +23,7 @@ pub struct App {
     pub allow_workflow_writes: bool,
     pub monitor_task: Option<tokio::task::AbortHandle>,
     pub completion_worker: Option<(tokio::task::AbortHandle, Arc<tokio::sync::Notify>)>,
+    pub report_workers: Option<crate::report_workers::Workers>,
     pub assistant: crate::assistant::AssistantSettings,
     pub model_output_tokens: u32,
     pub procurement: crate::procurement::ProcurementSettings,
@@ -30,6 +31,14 @@ pub struct App {
 
 pub fn router(state: App) -> Router {
     let protected = Router::new()
+        .route(
+            "/api/reports/{report_id}/process",
+            post(crate::report_workers::process),
+        )
+        .route(
+            "/api/reports/{report_id}/maintenance-request/generate",
+            post(crate::report_workers::generate),
+        )
         .route(
             "/api/work-orders/{work_order_id}/completion/process",
             post(crate::completion::request),
@@ -103,14 +112,35 @@ async fn health(State(state): State<App>) -> Json<Value> {
         ),
         state.ollama.ping()
     );
+    let running = |index| {
+        state
+            .report_workers
+            .as_ref()
+            .is_some_and(|w| w.running(index))
+    };
+    let monitor = state
+        .monitor_task
+        .as_ref()
+        .is_some_and(|task| !task.is_finished());
+    let completion = state
+        .completion_worker
+        .as_ref()
+        .is_some_and(|(task, _)| !task.is_finished());
+    let db = matches!(database, Ok(Ok(_)));
+    let healthy = db
+        && reachable
+        && available
+        && (0..3).all(running)
+        && completion
+        && (!state.monitor_enabled || monitor);
     Json(json!({
-        "status": "degraded",
+        "status": if healthy {"ok"} else {"degraded"},
         "components": {
             "database": {"reachable": matches!(database, Ok(Ok(_)))},
             "ollama": {"reachable": reachable, "modelAvailable": available, "model": state.ollama.model},
-            "reportWorker": {"running": false},
-            "draftWorker": {"running": false},
-            "reassessmentWorker": {"running": false},
+            "reportWorker": {"running": running(0)},
+            "draftWorker": {"running": running(1)},
+            "reassessmentWorker": {"running": running(2)},
             "completionWorker": {"running": state.completion_worker.as_ref().is_some_and(|(task, _)| !task.is_finished())},
             "workflowMonitor": {"enabled": state.monitor_enabled, "running": state.monitor_task.as_ref().is_some_and(|task| !task.is_finished())}
         }

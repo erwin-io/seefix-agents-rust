@@ -1,5 +1,5 @@
-use serde::Serialize;
-#[derive(Clone, Copy)]
+use serde::{Deserialize, Serialize};
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Urgency {
     Low,
     Medium,

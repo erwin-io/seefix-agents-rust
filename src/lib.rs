@@ -11,3 +11,8 @@ pub mod procurement;
 pub mod remote_image;
 pub mod scoring;
 pub mod work_orders;
+
+pub mod draft;
+pub mod inspection;
+pub mod report_engine;
+pub mod report_workers;

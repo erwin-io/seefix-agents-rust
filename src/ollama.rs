@@ -129,6 +129,15 @@ impl Ollama {
         request: ChatRequest<'_>,
         validate: impl Fn(&str) -> Option<T>,
     ) -> TransportResult<T> {
+        self.structured_chat(request, validate, |_| None).await
+    }
+
+    pub async fn structured_chat<T>(
+        &self,
+        request: ChatRequest<'_>,
+        validate: impl Fn(&str) -> Option<T>,
+        semantic_recheck: impl Fn(&str) -> Option<Value>,
+    ) -> TransportResult<T> {
         const REPAIR: &str = "You repair one SEEFIX JSON response.\nPreserve the meaning of the previous response and do not invent new facts.\nReturn exactly one complete JSON object matching the supplied schema.\nJSON only; no Markdown or commentary.";
         let ChatRequest {
             messages,
@@ -150,7 +159,13 @@ impl Ollama {
             {"role": "user", "content": format!("The following response did not match the schema. Repair its JSON shape without adding facts.\n{}", json!(previous))}
         ]);
         let second = self
-            .chat(repair, schema, context, tokens, keep_alive)
+            .chat(
+                semantic_recheck(raw).unwrap_or(repair),
+                schema,
+                context,
+                tokens,
+                keep_alive,
+            )
             .await?;
         validate(model_content(&second)?)
             .ok_or_else(|| "Ollama output failed one corrective attempt".into())

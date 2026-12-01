@@ -22,6 +22,26 @@ fn enabled(name: &str) -> bool {
     )
 }
 
+fn image_downloader() -> Result<ImageDownloader, Box<dyn std::error::Error>> {
+    ImageDownloader::new(
+        &setting("SEEFIX_ALLOWED_IMAGE_HOSTS", "res.cloudinary.com"),
+        setting("SEEFIX_IMAGE_MAX_REDIRECTS", "3").parse()?,
+        setting("SEEFIX_MAX_UPLOAD_MB", "10")
+            .parse::<usize>()?
+            .max(1)
+            .saturating_mul(1024 * 1024),
+        setting("SEEFIX_MAX_IMAGE_DIMENSION", "512")
+            .parse::<u32>()?
+            .max(1),
+        Duration::from_secs(
+            setting("SEEFIX_IMAGE_DOWNLOAD_TIMEOUT_SECONDS", "30")
+                .parse::<u64>()?
+                .max(1),
+        ),
+    )
+    .map_err(Into::into)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     dotenvy::dotenv().ok();
@@ -118,22 +138,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         && env::var("SEEFIX_RUST_ENABLE_COMPLETION_WORKER").as_deref() == Ok("1")
     {
         let wake = Arc::new(tokio::sync::Notify::new());
-        let downloader = ImageDownloader::new(
-            &setting("SEEFIX_ALLOWED_IMAGE_HOSTS", "res.cloudinary.com"),
-            setting("SEEFIX_IMAGE_MAX_REDIRECTS", "3").parse()?,
-            setting("SEEFIX_MAX_UPLOAD_MB", "10")
-                .parse::<usize>()?
-                .max(1)
-                .saturating_mul(1024 * 1024),
-            setting("SEEFIX_MAX_IMAGE_DIMENSION", "512")
-                .parse::<u32>()?
-                .max(1),
-            Duration::from_secs(
-                setting("SEEFIX_IMAGE_DOWNLOAD_TIMEOUT_SECONDS", "30")
-                    .parse::<u64>()?
-                    .max(1),
-            ),
-        )?;
+        let downloader = image_downloader()?;
         let worker = Worker {
             pool: db.clone(),
             ollama: ollama.clone(),
@@ -159,6 +164,47 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    let report_workers = if allow_workflow_writes
+        && env::var("SEEFIX_RUST_ENABLE_REPORT_WORKERS").as_deref() == Ok("1")
+    {
+        let downloader = image_downloader()?;
+        let engine = seefix_agents_rust::report_engine::EngineState {
+            db: db.clone(),
+            ollama: ollama.clone(),
+            downloader,
+            context: assistant.model_context,
+            tokens: model_output_tokens,
+            keep_alive: assistant.keep_alive.clone(),
+            thresholds: [
+                setting("SEEFIX_RECURRENCE_THRESHOLD", "2")
+                    .parse::<i32>()?
+                    .max(1),
+                setting("SEEFIX_VERIFICATION_THRESHOLD", "2")
+                    .parse::<i32>()?
+                    .max(1),
+                setting("SEEFIX_RECURRENCE_LOOKBACK_DAYS", "365")
+                    .parse::<i32>()?
+                    .max(1),
+                setting("SEEFIX_DUPLICATE_LOOKBACK_DAYS", "30")
+                    .parse::<i32>()?
+                    .max(1),
+            ],
+        };
+        Some(seefix_agents_rust::report_workers::Workers::spawn(
+            Arc::new(engine),
+            setting("SEEFIX_AGENT_WORKER_NAME", "seefix-agent-01"),
+            Duration::from_secs(
+                setting("SEEFIX_AGENT_POLL_SECONDS", "3")
+                    .parse::<u64>()?
+                    .max(1),
+            ),
+            setting("SEEFIX_AGENT_STALE_MINUTES", "30")
+                .parse::<i32>()?
+                .max(1),
+        ))
+    } else {
+        None
+    };
     let app = router(App {
         db,
         assistant,
@@ -173,6 +219,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         ollama,
         completion_worker,
+        report_workers,
         api_key: require_api_key.then_some(api_key),
         monitor_enabled,
         allow_workflow_writes,

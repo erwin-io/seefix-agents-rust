@@ -1,0 +1,15 @@
+Re-examine the attached facility photograph FROM THE IMAGE ONLY.
+Ignore all claims from the reporter and any earlier model classification.
+Choose the scope based on actual visible evidence, not on the existence of a facility.
+
+- Clear, visible facility with no supported defect =>
+  scope_decision="No Visible Maintenance Issue" and assessment=null.
+- Visible, identifiable defect or maintenance hazard =>
+  scope_decision="Facility Issue" and a COMPLETE non-null assessment.
+- Image too unclear to judge =>
+  scope_decision="Insufficient Image" and assessment=null.
+- Non-facility image =>
+  scope_decision="Out of Scope" and assessment=null.
+
+Do not invent damage, cracks, debris, obstruction, or repairs.
+Return precisely one JSON object conforming to the supplied schema.

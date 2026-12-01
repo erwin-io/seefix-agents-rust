@@ -1,0 +1,68 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "required_service": {
+      "maxLength": 700,
+      "minLength": 5,
+      "type": "string"
+    },
+    "required_capability": {
+      "maxLength": 700,
+      "minLength": 5,
+      "type": "string"
+    },
+    "scope_of_work": {
+      "maxLength": 1800,
+      "minLength": 10,
+      "type": "string"
+    },
+    "safety_requirements": {
+      "anyOf": [
+        {
+          "maxLength": 1200,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "estimated_manpower_min": {
+      "maximum": 100,
+      "minimum": 1,
+      "type": "integer"
+    },
+    "estimated_manpower_max": {
+      "maximum": 100,
+      "minimum": 1,
+      "type": "integer"
+    },
+    "estimated_duration_days_min": {
+      "exclusiveMinimum": 0,
+      "maximum": 365,
+      "type": "number"
+    },
+    "estimated_duration_days_max": {
+      "exclusiveMinimum": 0,
+      "maximum": 365,
+      "type": "number"
+    },
+    "additional_preliminary_materials": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 8,
+      "type": "array"
+    }
+  },
+  "required": [
+    "required_service",
+    "required_capability",
+    "scope_of_work",
+    "estimated_manpower_min",
+    "estimated_manpower_max",
+    "estimated_duration_days_min",
+    "estimated_duration_days_max"
+  ],
+  "type": "object"
+}

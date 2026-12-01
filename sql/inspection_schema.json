@@ -1,0 +1,181 @@
+{
+  "$defs": {
+    "AnalysisCertainty": {
+      "enum": [
+        "Low",
+        "Medium",
+        "High"
+      ],
+      "type": "string"
+    },
+    "FacilityCategory": {
+      "enum": [
+        "Electrical and Fire Safety",
+        "Structural and Surface Damage",
+        "Plumbing and Water Damage",
+        "Access and Safety Hazards",
+        "Building Fixtures and Equipment",
+        "Sanitation and Environmental",
+        "Roads, Walkways and Grounds",
+        "Other or Uncertain"
+      ],
+      "type": "string"
+    },
+    "ModelAssessment": {
+      "additionalProperties": false,
+      "properties": {
+        "category": {
+          "$ref": "#/$defs/FacilityCategory"
+        },
+        "summary": {
+          "maxLength": 240,
+          "minLength": 5,
+          "type": "string"
+        },
+        "observed_evidence": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 4,
+          "minItems": 1,
+          "type": "array"
+        },
+        "possible_causes": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 2,
+          "type": "array"
+        },
+        "risk_flags": {
+          "$ref": "#/$defs/RiskFlags"
+        },
+        "recommended_urgency": {
+          "$ref": "#/$defs/Urgency"
+        },
+        "urgency_reason": {
+          "maxLength": 240,
+          "minLength": 3,
+          "type": "string"
+        },
+        "estimated_min_hours": {
+          "maximum": 720,
+          "minimum": 0.25,
+          "type": "number"
+        },
+        "estimated_max_hours": {
+          "maximum": 1440,
+          "minimum": 0.25,
+          "type": "number"
+        },
+        "analysis_certainty": {
+          "$ref": "#/$defs/AnalysisCertainty"
+        },
+        "needs_review": {
+          "type": "boolean"
+        },
+        "limitation": {
+          "anyOf": [
+            {
+              "maxLength": 240,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "category",
+        "summary",
+        "observed_evidence",
+        "recommended_urgency",
+        "urgency_reason",
+        "estimated_min_hours",
+        "estimated_max_hours",
+        "analysis_certainty",
+        "needs_review"
+      ],
+      "type": "object"
+    },
+    "RiskFlags": {
+      "additionalProperties": false,
+      "properties": {
+        "immediate_danger": {
+          "type": "boolean"
+        },
+        "electrical_exposure": {
+          "type": "boolean"
+        },
+        "fire_or_smoke_indicator": {
+          "type": "boolean"
+        },
+        "structural_instability_indicator": {
+          "type": "boolean"
+        },
+        "active_flooding": {
+          "type": "boolean"
+        },
+        "blocked_access_or_exit": {
+          "type": "boolean"
+        },
+        "public_access_exposure": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "ScopeDecision": {
+      "enum": [
+        "Facility Issue",
+        "No Visible Maintenance Issue",
+        "Out of Scope",
+        "Insufficient Image"
+      ],
+      "type": "string"
+    },
+    "Urgency": {
+      "enum": [
+        "Low",
+        "Medium",
+        "High",
+        "Critical"
+      ],
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "scope_decision": {
+      "$ref": "#/$defs/ScopeDecision"
+    },
+    "scope_reason": {
+      "maxLength": 300,
+      "minLength": 5,
+      "type": "string"
+    },
+    "detected_subjects": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 6,
+      "type": "array"
+    },
+    "assessment": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ModelAssessment"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "scope_decision",
+    "scope_reason"
+  ],
+  "type": "object"
+}
