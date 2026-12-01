@@ -28,10 +28,26 @@ impl EngineState {
 
     pub async fn assess(&self, report: Uuid) -> Result<(Value, Value)> {
         let bundle = self.bundle(report).await?;
-        let url = bundle["Image"]
-            .as_str()
+        let photos = bundle["Images"]
+            .as_array()
+            .filter(|photos| !photos.is_empty())
             .ok_or("Report has no image record.")?;
-        let prepared = self.downloader.prepare(url).await?;
+        let urls: Vec<_> = photos
+            .iter()
+            .map(|photo| photo.as_str().ok_or("Report image URL is invalid."))
+            .collect::<std::result::Result<_, _>>()?;
+        let mut prepared = Vec::with_capacity(urls.len());
+        for pair in urls.chunks(2) {
+            let second = async {
+                match pair.get(1) {
+                    Some(url) => self.downloader.prepare(url).await.map(Some),
+                    None => Ok(None),
+                }
+            };
+            let (first, second) = tokio::try_join!(self.downloader.prepare(pair[0]), second)?;
+            prepared.push(first);
+            prepared.extend(second);
+        }
         let started = Instant::now();
         let mut metadata = json!({});
         for (key, column) in [
@@ -48,9 +64,18 @@ impl EngineState {
                 metadata[key] = bundle[column].clone();
             }
         }
+        let primary = &prepared[0];
+        let images: Vec<_> = prepared
+            .iter()
+            .map(|photo| STANDARD.encode(&photo.jpeg_bytes))
+            .collect();
+        eprintln!(
+            "SEEFIX report assessment report_id={report} image_count={}",
+            images.len()
+        );
         let mut result = inspection::infer(
             &self.ollama,
-            STANDARD.encode(prepared.jpeg_bytes),
+            &images,
             &metadata,
             self.context,
             self.tokens,
@@ -60,10 +85,11 @@ impl EngineState {
         result["provider"] = json!("ollama");
         result["model_id"] = json!(self.ollama.model);
         result["prompt_version"] = json!(inspection::VERSION);
-        result["original_width"] = json!(prepared.original_width);
-        result["original_height"] = json!(prepared.original_height);
-        result["processed_width"] = json!(prepared.processed_width);
-        result["processed_height"] = json!(prepared.processed_height);
+        result["image_count"] = json!(images.len());
+        result["original_width"] = json!(primary.original_width);
+        result["original_height"] = json!(primary.original_height);
+        result["processed_width"] = json!(primary.processed_width);
+        result["processed_height"] = json!(primary.processed_height);
         result["processing_time_ms"] =
             json!(started.elapsed().as_millis().min(i32::MAX as u128) as i32);
         let mut knowledge = Value::Null;

@@ -1,4 +1,4 @@
-Inspect the attached report image and return the complete SEEFIX structured result.
+Inspect the attached report photos and return the complete SEEFIX structured result.
 
 If a visible facility issue exists, choose one of the eight allowed categories, describe concise visible evidence, include no more than two possible causes, provide a cautious preliminary repair-hour range, and flag visible safety indicators.
 

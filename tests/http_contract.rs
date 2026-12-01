@@ -4,6 +4,7 @@ use axum::{
 };
 use seefix_agents_rust::{
     http::{router, App},
+    inspection,
     ollama::Ollama,
 };
 use serde_json::{json, Value};
@@ -146,6 +147,65 @@ async fn ollama_chat_sends_schema_and_residency_options() {
         .unwrap();
     server.abort();
     assert_eq!(reply["message"]["content"], "{\"summary\":\"fixture\"}");
+}
+
+#[tokio::test]
+async fn assessment_sends_all_photos_in_one_request() {
+    use axum::{routing::post, Json, Router};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let photos = ["cGhvdG8x", "cGhvdG8y", "cGhvdG8z", "cGhvdG80", "cGhvdG81"].map(str::to_owned);
+    let expected = photos.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let received = Arc::clone(&calls);
+    let mock = Router::new().route(
+        "/api/chat",
+        post(move |Json(body): Json<Value>| async move {
+            received.fetch_add(1, Ordering::Relaxed);
+            let message = &body["messages"][1];
+            assert_eq!(message["images"], json!(expected));
+            assert!(message["content"]
+                .as_str()
+                .unwrap()
+                .contains("in any photo"));
+            let assessment = json!({
+                "scope_decision": "Facility Issue",
+                "scope_reason": "Photo 5 shows a damaged railing.",
+                "assessment": {
+                    "category": "Structural and Surface Damage",
+                    "summary": "The railing is damaged.",
+                    "observed_evidence": ["Photo 5 shows a visibly bent railing."],
+                    "risk_flags": {"structural_instability_indicator": true},
+                    "recommended_urgency": "High",
+                    "urgency_reason": "Visible railing damage.",
+                    "estimated_min_hours": 2,
+                    "estimated_max_hours": 4,
+                    "analysis_certainty": "Medium",
+                    "needs_review": true
+                }
+            });
+            Json(json!({"message": {"content": assessment.to_string()}}))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async { axum::serve(listener, mock).await.unwrap() });
+    let ollama = Ollama::new(url, "test-qwen".to_owned(), 1, Duration::from_secs(2)).unwrap();
+    let result = inspection::infer(&ollama, &photos, &json!({}), 4096, 768, "15m")
+        .await
+        .unwrap();
+    server.abort();
+
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(result["scope_validation"]["decision"], "Facility Issue");
+    assert_eq!(
+        result["assessment"]["observed_evidence"][0],
+        "Photo 5 shows a visibly bent railing."
+    );
+    assert_eq!(
+        result["assessment"]["risk_flags"]["structural_instability_indicator"],
+        true
+    );
 }
 
 async fn post_json(app: axum::Router, path: &str, body: Value, key: &str) -> (StatusCode, Value) {

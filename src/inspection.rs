@@ -9,7 +9,8 @@ use serde_json::{json, Value};
 const SYSTEM: &str = include_str!("../sql/inspection_system.txt");
 const USER: &str = include_str!("../sql/inspection_user.txt");
 const RECHECK: &str = include_str!("../sql/inspection_recheck.txt");
-pub const VERSION: &str = "facility-inspection-v12-complete-summary";
+const MULTIPLE_PHOTOS: &str = "Consider all attached photos together and return one assessment for the report. The first photo is the primary view. A visible facility issue in any photo can establish Facility Issue. Base the category on the most safety-relevant visible issue and include visible risk indicators from every relevant photo. Use photo numbers where they help explain evidence. A clean or unrelated photo cannot negate a visible hazard in another photo.";
+pub const VERSION: &str = "facility-inspection-v13-multiple-photos";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -142,7 +143,7 @@ fn floor(category: &str) -> Option<Urgency> {
 
 pub async fn infer(
     ollama: &Ollama,
-    image: String,
+    images: &[String],
     metadata: &Value,
     context: u32,
     tokens: u32,
@@ -150,9 +151,14 @@ pub async fn infer(
 ) -> crate::report_engine::Result<Value> {
     let schema = serde_json::from_str(include_str!("../sql/inspection_schema.json"))?;
     let messages = |prompt: &str| {
+        let content = if images.len() > 1 {
+            format!("{MULTIPLE_PHOTOS}\n\n{prompt}")
+        } else {
+            prompt.to_owned()
+        };
         json!([
             {"role":"system","content":SYSTEM},
-            {"role":"user","content":prompt,"images":[image]}
+            {"role":"user","content":content,"images":images}
         ])
     };
     let prompt = if metadata
