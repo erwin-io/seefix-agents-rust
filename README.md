@@ -1,6 +1,6 @@
 # SEEFIX Agents Rust
 
-The development service provides diagnostics, report and completion status, the fact-only assistant, procurement package preview, work-order previews and review, and workflow monitoring. The report, reassessment, draft, and completion workers remain pending. See [MIGRATION_REPORT.md](MIGRATION_REPORT.md).
+The development service provides diagnostics, report and completion status, the fact-only assistant, procurement package preview and clarification drafting, work-order previews and review, workflow monitoring, and an opt-in completion worker. Initial report assessment, reassessment, and maintenance-draft workers remain pending. See [MIGRATION_REPORT.md](MIGRATION_REPORT.md).
 
 ## Start on an isolated test environment
 
@@ -11,7 +11,7 @@ The development service provides diagnostics, report and completion status, the 
 
 Run `cargo test --locked` and `cargo build --release --locked`, or run `validate_windows.bat` on Windows. The Windows validation command uses port 8000 for a smoke test and requires that port to be free.
 
-To test review persistence and workflow monitoring, set `SEEFIX_RUST_ALLOW_WORKFLOW_WRITES=1` with an isolated test database. `SEEFIX_WORKFLOW_MONITOR_ENABLED` controls the background monitor and `SEEFIX_WORKFLOW_MONITOR_SECONDS` sets its polling interval. The manual monitor route also requires the write opt-in.
+To test review persistence and workflow monitoring, set `SEEFIX_RUST_ALLOW_WORKFLOW_WRITES=1` with an isolated test database. `SEEFIX_WORKFLOW_MONITOR_ENABLED` controls the background monitor and `SEEFIX_WORKFLOW_MONITOR_SECONDS` sets its polling interval. The manual monitor route also requires the write opt-in. Set `SEEFIX_RUST_ENABLE_COMPLETION_WORKER=1` as well to test completion processing on the isolated database. Use a single Agent service per test queue.
 
 The PostgreSQL test needs a newly created loopback database named `seefix_workflow_test`. Set `SEEFIX_WORKFLOW_TEST_DATABASE_URL` and run `cargo test --locked --test postgres_workflows -- --ignored`. CI provisions its own PostgreSQL service for this test.
 

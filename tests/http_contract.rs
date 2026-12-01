@@ -30,7 +30,9 @@ fn app(url: &str, key: Option<&str>) -> axum::Router {
         monitor_enabled: false,
         allow_workflow_writes: false,
         monitor_task: None,
+        completion_worker: None,
         assistant: Default::default(),
+        model_output_tokens: 768,
         procurement: Default::default(),
     })
 }
@@ -263,4 +265,47 @@ async fn ollama_expands_context_without_changing_output_budget() {
     server.abort();
     assert_eq!(reply["done_reason"], "stop");
     assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn corrective_ollama_retry_sends_only_text_on_retry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_mock = calls.clone();
+    let mock = axum::Router::new().route(
+        "/api/chat",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| async move {
+            let content = match calls_mock.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    assert_eq!(body["messages"][0]["images"][0], "image-fixture");
+                    "{\"answer\":7}"
+                }
+                1 => {
+                    assert!(body["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|message| message.get("images").is_none()));
+                    "{\"answer\":\"visible evidence\"}"
+                }
+                _ => panic!("unexpected third call"),
+            };
+            axum::Json(json!({"message":{"content":content}}))
+        }),
+    );
+    let server = tokio::spawn(async { axum::serve(listener, mock).await.unwrap() });
+    let ollama = Ollama::new(url, "test-qwen".to_owned(), 1, Duration::from_secs(2)).unwrap();
+    let result = ollama.corrective_chat(
+        seefix_agents_rust::ollama::ChatRequest {
+            messages: json!([{"role":"user","content":"Use this image","images":["image-fixture"]}]),
+            schema: json!({"type":"object"}), context: 2048, tokens: 384, keep_alive: "15m",
+        },
+        |text| serde_json::from_str::<Value>(text).ok()?["answer"].as_str().map(str::to_owned),
+    ).await.unwrap();
+    server.abort();
+    assert_eq!(result, "visible evidence");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }

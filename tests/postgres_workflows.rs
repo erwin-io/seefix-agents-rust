@@ -7,7 +7,7 @@ use seefix_agents_rust::{
     http::{router, App},
     ollama::Ollama,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use sqlx::postgres::PgPoolOptions;
 use std::{sync::Arc, time::Duration};
 use tower::ServiceExt;
@@ -59,7 +59,9 @@ async fn procurement_preview_and_monitor_transactions() {
         monitor_enabled: false,
         allow_workflow_writes: true,
         monitor_task: None,
+        completion_worker: None,
         assistant: Default::default(),
+        model_output_tokens: 768,
         procurement: Default::default(),
     });
 
@@ -94,6 +96,18 @@ async fn procurement_preview_and_monitor_transactions() {
     assert_eq!(draft["readiness"]["ready"], true);
     assert_eq!(draft["variance"]["has_warnings"], true);
 
+    let clarification = "/api/procurement/00000000-0000-4000-8000-000000000006/clarifications/00000000-0000-4000-8000-000000000009/draft";
+    let (status, draft) = post(app.clone(), clarification).await;
+    assert_eq!(status, StatusCode::OK, "{draft}");
+    assert_eq!(draft["generation_mode"], "deterministic_fallback");
+    assert_eq!(draft["field_inspection_required"], true);
+    let persisted: Value =
+        sqlx::query_scalar(r#"SELECT "AiDraftJson" FROM dbo."ProcurementClarifications""#)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(persisted, draft);
+
     let work_order_review = "/api/work-orders/00000000-0000-4000-8000-000000000008/review";
     let (first_review, second_review) = tokio::join!(
         post(app.clone(), work_order_review),
@@ -101,10 +115,12 @@ async fn procurement_preview_and_monitor_transactions() {
     );
     assert_eq!(first_review.0, StatusCode::OK, "{}", first_review.1);
     assert_eq!(first_review, second_review);
-    let event_count: i64 = sqlx::query_scalar(r#"SELECT count(*) FROM dbo."OutboxEvents""#)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let event_count: i64 = sqlx::query_scalar(
+        r#"SELECT count(*) FROM dbo."OutboxEvents" WHERE "AggregateType"='WORK_ORDER'"#,
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(
         event_count, 1,
         "review retries must reuse the deduplicated outbox event"
@@ -148,7 +164,7 @@ async fn procurement_preview_and_monitor_transactions() {
 
     let (first, second) = tokio::join!(
         post(app.clone(), "/api/monitor/run"),
-        post(app, "/api/monitor/run"),
+        post(app.clone(), "/api/monitor/run"),
     );
     assert_eq!(first.0, StatusCode::OK, "{}", first.1);
     assert_eq!(second.0, StatusCode::OK, "{}", second.1);
@@ -159,4 +175,86 @@ async fn procurement_preview_and_monitor_transactions() {
             .as_i64()
             .unwrap();
     assert_eq!(total, 1);
+
+    let completion_id = uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000008").unwrap();
+    sqlx::query(
+        r#"UPDATE dbo."WorkOrders" SET "Status"='COMPLETION_SUBMITTED',
+                 "CompletionAgentStatus"='PENDING', "RepairNotes"='Fixed wiring' WHERE "Id"=$1"#,
+    )
+    .bind(completion_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let claim = |worker: &str| {
+        let worker = worker.to_owned();
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i32>(
+                r#"SELECT "CompletionAgentAttemptCount"
+                FROM dbo."ClaimNextPendingCompletionWorkOrder"($1)"#,
+            )
+            .bind(worker)
+            .fetch_optional(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let (first, second) = tokio::join!(claim("fixture-1"), claim("fixture-2"));
+    assert_eq!(
+        [first, second].into_iter().flatten().collect::<Vec<_>>(),
+        vec![1]
+    );
+    sqlx::query(
+        r#"UPDATE dbo."WorkOrders" SET "CompletionAgentStartedAt"=now()-interval '10 minutes'
+                   WHERE "Id"=$1"#,
+    )
+    .bind(completion_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let recovered: i32 =
+        sqlx::query_scalar(r#"SELECT dbo."RequeueStaleCompletionAgentWorkOrders"(1)"#)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(recovered, 1);
+    assert_eq!(claim("fixture-reclaimed").await, Some(2));
+    assert!(
+        !seefix_agents_rust::completion::store(&pool, completion_id, 1, Err("stale result"))
+            .await
+            .unwrap()
+    );
+    let result = json!({"visual_result":"VISIBLE_IMPROVEMENT","provider":"ollama",
+        "model_id":"fixture-model","prompt_version":"fixture","processing_time_ms":5});
+    assert!(
+        seefix_agents_rust::completion::store(&pool, completion_id, 2, Ok(&result))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !seefix_agents_rust::completion::store(&pool, completion_id, 2, Ok(&result))
+            .await
+            .unwrap()
+    );
+    let persisted: Value = sqlx::query_scalar(
+        r#"SELECT "CompletionAssessmentJson" FROM dbo."WorkOrders" WHERE "Id"=$1"#,
+    )
+    .bind(completion_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(persisted, result);
+    let events: i64 = sqlx::query_scalar(
+        r#"SELECT count(*) FROM dbo."OutboxEvents"
+        WHERE "EventName" IN ('work_order.completion.assessed','work_order.completion.failed')"#,
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(events, 1);
+    let notifications: i64 = sqlx::query_scalar(r#"SELECT count(*) FROM dbo."Notifications""#)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(notifications, 1);
 }

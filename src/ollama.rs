@@ -125,6 +125,38 @@ impl Ollama {
             .await?)
     }
 
+    pub async fn corrective_chat<T>(
+        &self,
+        request: ChatRequest<'_>,
+        validate: impl Fn(&str) -> Option<T>,
+    ) -> TransportResult<T> {
+        const REPAIR: &str = "You repair one SEEFIX JSON response.\nPreserve the meaning of the previous response and do not invent new facts.\nReturn exactly one complete JSON object matching the supplied schema.\nJSON only; no Markdown or commentary.";
+        let ChatRequest {
+            messages,
+            schema,
+            context,
+            tokens,
+            keep_alive,
+        } = request;
+        let first = self
+            .chat(messages, schema.clone(), context, tokens, keep_alive)
+            .await?;
+        let raw = model_content(&first)?;
+        if let Some(typed) = validate(raw) {
+            return Ok(typed);
+        }
+        let previous: String = raw.chars().take(4000).collect();
+        let repair = json!([
+            {"role": "system", "content": REPAIR},
+            {"role": "user", "content": format!("The following response did not match the schema. Repair its JSON shape without adding facts.\n{}", json!(previous))}
+        ]);
+        let second = self
+            .chat(repair, schema, context, tokens, keep_alive)
+            .await?;
+        validate(model_content(&second)?)
+            .ok_or_else(|| "Ollama output failed one corrective attempt".into())
+    }
+
     pub async fn interactive_chat(
         &self,
         request: ChatRequest<'_>,
@@ -229,4 +261,11 @@ fn expanded_context(current: u64, prompt_tokens: u64, output_tokens: u32) -> Opt
     let required = (current * 2).max(prompt_tokens.saturating_add(u64::from(output_tokens) + 256));
     let next = required.min(16384).div_ceil(1024) * 1024;
     (next > current).then_some(next)
+}
+
+fn model_content(response: &Value) -> TransportResult<&str> {
+    response["message"]["content"]
+        .as_str()
+        .filter(|text| !text.trim().is_empty())
+        .ok_or_else(|| "Ollama returned missing or empty model content".into())
 }

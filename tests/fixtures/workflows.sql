@@ -112,3 +112,112 @@ VALUES ('00000000-0000-4000-8000-000000000008','00000000-0000-4000-8000-00000000
         'PENDING_ASSIGNMENT','00000000-0000-4000-8000-000000000001',
         '00000000-0000-4000-8000-000000000002','00000000-0000-4000-8000-000000000007',
         'PROCUREMENT','CONTRACTOR','Isolate supply first',4);
+
+ALTER TABLE dbo."Reports" ADD COLUMN "AssessmentJson" jsonb, ADD COLUMN "AiSummary" text;
+ALTER TABLE dbo."ProcurementHandoffs" ADD COLUMN "HandoffNo" text DEFAULT 'PH-1',
+    ADD COLUMN "MaintenanceRequestId" uuid;
+UPDATE dbo."ProcurementHandoffs" SET "MaintenanceRequestId"='00000000-0000-4000-8000-000000000002';
+ALTER TABLE dbo."ProcurementClarifications" ADD COLUMN "ProcurementHandoffId" uuid,
+    ADD COLUMN "AiResponseDraft" text, ADD COLUMN "AiDraftJson" jsonb;
+INSERT INTO dbo."ProcurementClarifications" ("Id","Status","Question","AskedAt","ProcurementHandoffId")
+VALUES ('00000000-0000-4000-8000-000000000009','OPEN','Does the recorded scope include rewiring?',
+        '2026-11-30T00:00:00Z','00000000-0000-4000-8000-000000000006');
+
+ALTER TABLE dbo."WorkOrders" ADD COLUMN "WorkOrderNo" varchar DEFAULT 'WO-1',
+    ADD COLUMN "CreatedAt" timestamptz DEFAULT now(), ADD COLUMN "UpdatedAt" timestamptz DEFAULT now(),
+    ADD COLUMN "CompletionSubmittedAt" timestamptz, ADD COLUMN "CompletionAgentStatus" text DEFAULT 'NOT_REQUESTED',
+    ADD COLUMN "CompletionAgentAttemptCount" integer DEFAULT 0,
+    ADD COLUMN "CompletionAgentClaimedAt" timestamptz, ADD COLUMN "CompletionAgentClaimedBy" text,
+    ADD COLUMN "CompletionAgentStartedAt" timestamptz, ADD COLUMN "CompletionAgentCompletedAt" timestamptz,
+    ADD COLUMN "CompletionAgentLastError" text, ADD COLUMN "CompletionVisualResult" text,
+    ADD COLUMN "CompletionAssessmentJson" jsonb, ADD COLUMN "CompletionAiProvider" text,
+    ADD COLUMN "CompletionAiModelId" text, ADD COLUMN "CompletionAiPromptVersion" text,
+    ADD COLUMN "CompletionAiProcessingTimeMs" integer, ADD COLUMN "RepairNotes" text,
+    ADD COLUMN "ActualDurationDays" numeric, ADD COLUMN "ActualCrewSize" integer, ADD COLUMN "ActualLaborHours" numeric;
+ALTER TABLE dbo."OutboxEvents" ADD COLUMN "ChannelName" text;
+CREATE TABLE dbo."Users" ("Id" uuid PRIMARY KEY, "Role" text, "IsActive" boolean);
+CREATE TABLE dbo."Notifications" (
+    "UserId" uuid, "Type" text, "Title" text, "Message" text, "EntityType" text, "EntityId" uuid, "Payload" jsonb
+);
+CREATE TABLE dbo."ReportImages" ("ReportId" uuid,"SecureUrl" text,"IsPrimary" boolean,"CreatedAt" timestamptz);
+CREATE TABLE dbo."WorkOrderImages" ("WorkOrderId" uuid,"SecureUrl" text,"ImageType" text,"CreatedAt" timestamptz);
+CREATE TABLE dbo."WorkOrderMaterials" (
+    "WorkOrderId" uuid,"Stage" text,"MaterialName" text,"Unit" text,"Quantity" numeric,"Notes" text,"CreatedAt" timestamptz
+);
+INSERT INTO dbo."Users" VALUES ('00000000-0000-4000-8000-000000000005','MAINTENANCE_SUPERVISOR',true);
+
+CREATE OR REPLACE FUNCTION "dbo"."ClaimNextPendingCompletionWorkOrder"
+(
+    p_worker_name TEXT
+)
+RETURNS TABLE
+(
+    "Id" UUID,
+    "WorkOrderNo" VARCHAR,
+    "CompletionAgentAttemptCount" INTEGER
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    RETURN QUERY
+    WITH candidate AS
+    (
+        SELECT wo."Id"
+        FROM "dbo"."WorkOrders" wo
+        WHERE wo."CompletionAgentStatus" = 'PENDING'
+        ORDER BY wo."CompletionSubmittedAt" ASC NULLS LAST,
+                 wo."CreatedAt" ASC
+        LIMIT 1
+        FOR UPDATE SKIP LOCKED
+    )
+    UPDATE "dbo"."WorkOrders" wo
+    SET
+        "CompletionAgentStatus" = 'PROCESSING',
+        "CompletionAgentClaimedAt" = NOW(),
+        "CompletionAgentClaimedBy" = p_worker_name,
+        "CompletionAgentStartedAt" = NOW(),
+        "CompletionAgentCompletedAt" = NULL,
+        "CompletionAgentAttemptCount" =
+            wo."CompletionAgentAttemptCount" + 1,
+        "CompletionAgentLastError" = NULL
+    FROM candidate c
+    WHERE wo."Id" = c."Id"
+    RETURNING
+        wo."Id",
+        wo."WorkOrderNo",
+        wo."CompletionAgentAttemptCount";
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION "dbo"."RequeueStaleCompletionAgentWorkOrders"
+(
+    p_stale_minutes INTEGER
+)
+RETURNS INTEGER
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_count INTEGER;
+BEGIN
+    UPDATE "dbo"."WorkOrders"
+    SET
+        "CompletionAgentStatus" = 'PENDING',
+        "CompletionAgentClaimedAt" = NULL,
+        "CompletionAgentClaimedBy" = NULL,
+        "CompletionAgentStartedAt" = NULL,
+        "CompletionAgentLastError" =
+            COALESCE("CompletionAgentLastError" || E'\n', '') ||
+            'Automatically requeued after stale completion-Agent claim.'
+    WHERE "CompletionAgentStatus" = 'PROCESSING'
+      AND COALESCE
+          (
+              "CompletionAgentStartedAt",
+              "CompletionAgentClaimedAt",
+              "UpdatedAt"
+          )
+          < NOW() - make_interval(mins => GREATEST(p_stale_minutes, 1));
+
+    GET DIAGNOSTICS v_count = ROW_COUNT;
+    RETURN v_count;
+END;
+$$;

@@ -22,12 +22,22 @@ pub struct App {
     pub monitor_enabled: bool,
     pub allow_workflow_writes: bool,
     pub monitor_task: Option<tokio::task::AbortHandle>,
+    pub completion_worker: Option<(tokio::task::AbortHandle, Arc<tokio::sync::Notify>)>,
     pub assistant: crate::assistant::AssistantSettings,
+    pub model_output_tokens: u32,
     pub procurement: crate::procurement::ProcurementSettings,
 }
 
 pub fn router(state: App) -> Router {
     let protected = Router::new()
+        .route(
+            "/api/work-orders/{work_order_id}/completion/process",
+            post(crate::completion::request),
+        )
+        .route(
+            "/api/procurement/{handoff_id}/clarifications/{clarification_id}/draft",
+            post(crate::clarification::draft),
+        )
         .route(
             "/api/maintenance-reviews/{maintenance_review_id}/work-order/preview",
             post(crate::work_orders::preview_internal),
@@ -101,7 +111,7 @@ async fn health(State(state): State<App>) -> Json<Value> {
             "reportWorker": {"running": false},
             "draftWorker": {"running": false},
             "reassessmentWorker": {"running": false},
-            "completionWorker": {"running": false},
+            "completionWorker": {"running": state.completion_worker.as_ref().is_some_and(|(task, _)| !task.is_finished())},
             "workflowMonitor": {"enabled": state.monitor_enabled, "running": state.monitor_task.as_ref().is_some_and(|task| !task.is_finished())}
         }
     }))

@@ -1,7 +1,9 @@
 use seefix_agents_rust::{
     assistant::AssistantSettings,
+    completion::Worker,
     http::{router, App},
     ollama::Ollama,
+    remote_image::ImageDownloader,
 };
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use std::{env, sync::Arc, time::Duration};
@@ -108,9 +110,59 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let monitor = (monitor_enabled && allow_workflow_writes)
         .then(|| seefix_agents_rust::monitor::spawn(db.clone(), monitor_interval));
+    let ollama = Arc::new(ollama);
+    let model_output_tokens = setting("SEEFIX_MODEL_MAX_OUTPUT_TOKENS", "768")
+        .parse::<u32>()?
+        .max(256);
+    let completion_worker = if allow_workflow_writes
+        && env::var("SEEFIX_RUST_ENABLE_COMPLETION_WORKER").as_deref() == Ok("1")
+    {
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let downloader = ImageDownloader::new(
+            &setting("SEEFIX_ALLOWED_IMAGE_HOSTS", "res.cloudinary.com"),
+            setting("SEEFIX_IMAGE_MAX_REDIRECTS", "3").parse()?,
+            setting("SEEFIX_MAX_UPLOAD_MB", "10")
+                .parse::<usize>()?
+                .max(1)
+                .saturating_mul(1024 * 1024),
+            setting("SEEFIX_MAX_IMAGE_DIMENSION", "512")
+                .parse::<u32>()?
+                .max(1),
+            Duration::from_secs(
+                setting("SEEFIX_IMAGE_DOWNLOAD_TIMEOUT_SECONDS", "30")
+                    .parse::<u64>()?
+                    .max(1),
+            ),
+        )?;
+        let worker = Worker {
+            pool: db.clone(),
+            ollama: ollama.clone(),
+            downloader,
+            name: setting(
+                "SEEFIX_COMPLETION_WORKER_NAME",
+                "seefix-completion-agent-01",
+            ),
+            poll: Duration::from_secs(
+                setting("SEEFIX_COMPLETION_POLL_SECONDS", "3")
+                    .parse::<u64>()?
+                    .max(1),
+            ),
+            stale_minutes: setting("SEEFIX_COMPLETION_STALE_MINUTES", "30")
+                .parse::<i32>()?
+                .max(1),
+            context: assistant.model_context,
+            output_tokens: model_output_tokens,
+            keep_alive: assistant.keep_alive.clone(),
+            wake: wake.clone(),
+        };
+        Some((tokio::spawn(worker.run()).abort_handle(), wake))
+    } else {
+        None
+    };
     let app = router(App {
         db,
         assistant,
+        model_output_tokens,
         procurement: seefix_agents_rust::procurement::ProcurementSettings {
             expected_days: setting("SEEFIX_PROCUREMENT_EXPECTED_DAYS", "3")
                 .parse::<i32>()?
@@ -119,7 +171,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .parse::<i32>()?
                 .max(1),
         },
-        ollama: Arc::new(ollama),
+        ollama,
+        completion_worker,
         api_key: require_api_key.then_some(api_key),
         monitor_enabled,
         allow_workflow_writes,
