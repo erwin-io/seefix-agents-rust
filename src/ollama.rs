@@ -111,18 +111,17 @@ impl Ollama {
             permit: Some(self.slots.acquire().await?),
             released: &self.slot_released,
         };
-        Ok(self
-            .send(
-                ChatRequest {
-                    messages,
-                    schema,
-                    context,
-                    tokens,
-                    keep_alive,
-                },
-                self.timeout,
-            )
-            .await?)
+        self.send(
+            ChatRequest {
+                messages,
+                schema,
+                context,
+                tokens,
+                keep_alive,
+            },
+            self.timeout,
+        )
+        .await
     }
 
     pub async fn corrective_chat<T>(

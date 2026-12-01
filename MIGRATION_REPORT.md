@@ -16,7 +16,7 @@ This migration continues from Rust commit `08fe750ecbb63606903809d50d89774b1f904
 
 | Gate | Result |
 | --- | --- |
-| Rust validation | 18 unit and HTTP tests passed, and the Linux release build passed |
+| Rust validation | 18 unit and HTTP tests passed. The locked Linux release build, formatting check, and Clippy strict check passed |
 | Disposable PostgreSQL | Dedicated test passed for procurement package and work-order previews, overlapping Work Order reviews, deduplicated outbox writes, overlapping monitor calls, rollback after a late SQL failure, clarification fallback, concurrent completion claims, stale recovery, and attempt-fenced completion writes |
 | Native completion smoke test | Passed HTTP queueing, HTTPS download, image preprocessing, mock Ollama inference, supervisor-review enforcement, and fenced persistence against disposable PostgreSQL |
 | Python–Rust HTTP parity | Eight earlier read-path comparisons passed on the supplied schema. Twelve newer comparisons passed against isolated workflow fixtures and a mock Ollama server, excluding clock-dependent fields |
