@@ -3,7 +3,7 @@ use axum::{
     extract::{Path, Request, State},
     http::StatusCode,
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::{Html, IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -75,6 +75,27 @@ pub fn router(state: App) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/health", get(health))
+        .route(
+            "/openapi.json",
+            get(|| async {
+                (
+                    [("content-type", "application/json")],
+                    include_str!("../assets/openapi/openapi.json"),
+                )
+            }),
+        )
+        .route(
+            "/docs",
+            get(|| async { Html(include_str!("../assets/openapi/swagger.html")) }),
+        )
+        .route(
+            "/redoc",
+            get(|| async { Html(include_str!("../assets/openapi/redoc.html")) }),
+        )
+        .route(
+            "/docs/oauth2-redirect",
+            get(|| async { Html(include_str!("../assets/openapi/oauth2-redirect.html")) }),
+        )
         .merge(protected)
         .with_state(state)
 }

@@ -15,6 +15,8 @@ To test review persistence and workflow monitoring, set `SEEFIX_RUST_ALLOW_WORKF
 
 The PostgreSQL test needs a newly created loopback database named `seefix_workflow_test`. Set `SEEFIX_WORKFLOW_TEST_DATABASE_URL` and run `cargo test --locked --test postgres_workflows -- --ignored`. CI provisions its own PostgreSQL service for this test.
 
+The compatible API schema and interactive documentation are available at `/openapi.json`, `/docs`, and `/redoc`.
+
 ## Production cutover and rollback
 
 Cutover requires the full route and database parity suite, isolated queue concurrency and fencing tests, Windows startup, and a measured comparison with the Python service on the shared Qwen model. Keep the production service on Python while those gates are open.

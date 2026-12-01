@@ -327,3 +327,22 @@ async fn report_write_routes_require_auth_and_enabled_workers() {
         );
     }
 }
+
+#[tokio::test]
+async fn openapi_exposes_the_python_route_contract() {
+    let (status, schema) = get(
+        app("http://127.0.0.1:1", Some("fixture-key")),
+        "/openapi.json",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(schema["info"]["version"], "4.0.0");
+    let paths = schema["paths"].as_object().unwrap();
+    assert_eq!(paths.len(), 13);
+    assert!(
+        paths["/api/reports/{report_id}/process"]["post"]["responses"]
+            .get("202")
+            .is_some()
+    );
+}
