@@ -28,6 +28,10 @@ fn app(url: &str, key: Option<&str>) -> axum::Router {
         ),
         api_key: key.map(str::to_owned),
         monitor_enabled: false,
+        allow_workflow_writes: false,
+        monitor_task: None,
+        assistant: Default::default(),
+        procurement: Default::default(),
     })
 }
 
@@ -139,4 +143,124 @@ async fn ollama_chat_sends_schema_and_residency_options() {
         .unwrap();
     server.abort();
     assert_eq!(reply["message"]["content"], "{\"summary\":\"fixture\"}");
+}
+
+async fn post_json(app: axum::Router, path: &str, body: Value, key: &str) -> (StatusCode, Value) {
+    let request = Request::post(path)
+        .header("content-type", "application/json")
+        .header("x-seefix-agent-key", key)
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 16_384).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn assistant_skips_inference_without_facts_and_rejects_external_navigation() {
+    let app = app("http://localhost:1", Some("assistant-key"));
+    let path = "/api/assistant/respond";
+    let (status, no_facts) = post_json(
+        app.clone(),
+        path,
+        json!({"role":"ADMIN","question":"Open work orders?"}),
+        "assistant-key",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(no_facts["status"], "NO_FACTS");
+    assert_eq!(no_facts["citedFactIds"], json!([]));
+    assert_eq!(no_facts["model"], Value::Null);
+
+    let unsafe_navigation = json!({"role":"ADMIN","question":"Open work orders?",
+        "facts":[{"id":"work_order:1","kind":"work_order","label":"WO-1","navigation":"//example.test"}]});
+    let (status, _) = post_json(app, path, unsafe_navigation, "assistant-key").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn assistant_limits_citations_navigation_and_links() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let mock = axum::Router::new().route(
+        "/api/chat",
+        axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+            assert_eq!(body["options"]["num_predict"], 384);
+            assert_eq!(body["keep_alive"], "15m");
+            assert!(!body["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("/work-orders/1"));
+            axum::Json(json!({"message":{"content": json!({
+            "answer":"WO-1 is open. https://example.test",
+            "cited_fact_ids":["work_order:1","work_order:2","work_order:1"]
+        }).to_string()}}))
+        }),
+    );
+    let server = tokio::spawn(async { axum::serve(listener, mock).await.unwrap() });
+    let (status, answer) = post_json(
+        app(&url, Some("assistant-key")), "/api/assistant/respond",
+        json!({"role":"MAINTENANCE_STAFF","question":"Open work orders?",
+            "facts":[{"id":"work_order:1","kind":"work_order","label":"WO-1","navigation":"/work-orders/1"}]}),
+        "assistant-key",
+    ).await;
+    server.abort();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answer["status"], "ANSWERED");
+    assert_eq!(answer["answer"], "WO-1 is open. [link removed]");
+    assert_eq!(answer["citedFactIds"], json!(["work_order:1"]));
+    assert_eq!(
+        answer["navigation"],
+        json!([{"factId":"work_order:1","path":"/work-orders/1","label":"WO-1"}])
+    );
+}
+
+#[tokio::test]
+async fn monitor_requires_explicit_write_opt_in() {
+    let (status, _) = post_json(
+        app("http://localhost:1", Some("monitor-key")),
+        "/api/monitor/run",
+        Value::Null,
+        "monitor-key",
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn ollama_expands_context_without_changing_output_budget() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_mock = calls.clone();
+    let mock = axum::Router::new().route("/api/chat", axum::routing::post(move |axum::Json(body): axum::Json<Value>| async move {
+        assert_eq!(body["options"]["num_predict"], 384);
+        match calls_mock.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                assert_eq!(body["options"]["num_ctx"], 4096);
+                (StatusCode::BAD_REQUEST, axum::Json(json!({"error": "exceed_context_size_error", "n_prompt_tokens": 5000})))
+            }
+            1 => {
+                assert_eq!(body["options"]["num_ctx"], 8192);
+                (StatusCode::OK, axum::Json(json!({"done_reason":"length","prompt_eval_count":8070,"eval_count":100})))
+            }
+            2 => {
+                assert_eq!(body["options"]["num_ctx"], 16384);
+                (StatusCode::OK, axum::Json(json!({"done_reason":"stop"})))
+            }
+            _ => panic!("unexpected extra retry"),
+        }
+    }));
+    let server = tokio::spawn(async { axum::serve(listener, mock).await.unwrap() });
+    let ollama = Ollama::new(url, "test-qwen".to_owned(), 1, Duration::from_secs(2)).unwrap();
+    let reply = ollama
+        .chat(json!([]), json!({}), 2048, 384, "15m")
+        .await
+        .unwrap();
+    server.abort();
+    assert_eq!(reply["done_reason"], "stop");
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
 }

@@ -4,7 +4,7 @@ use axum::{
     http::StatusCode,
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -20,10 +20,32 @@ pub struct App {
     pub ollama: Arc<Ollama>,
     pub api_key: Option<String>,
     pub monitor_enabled: bool,
+    pub allow_workflow_writes: bool,
+    pub monitor_task: Option<tokio::task::AbortHandle>,
+    pub assistant: crate::assistant::AssistantSettings,
+    pub procurement: crate::procurement::ProcurementSettings,
 }
 
 pub fn router(state: App) -> Router {
     let protected = Router::new()
+        .route(
+            "/api/maintenance-reviews/{maintenance_review_id}/work-order/preview",
+            post(crate::work_orders::preview_internal),
+        )
+        .route(
+            "/api/procurement-outcomes/{procurement_outcome_id}/work-order/preview",
+            post(crate::work_orders::preview_procurement),
+        )
+        .route(
+            "/api/work-orders/{work_order_id}/review",
+            post(crate::work_orders::review),
+        )
+        .route("/api/monitor/run", post(crate::monitor::run_now))
+        .route(
+            "/api/maintenance-requests/{maintenance_request_id}/procurement-package/preview",
+            post(crate::procurement::preview),
+        )
+        .route("/api/assistant/respond", post(crate::assistant::respond))
         .route("/api/reports/{report_id}/status", get(report_status))
         .route(
             "/api/work-orders/{work_order_id}/completion/status",
@@ -80,16 +102,16 @@ async fn health(State(state): State<App>) -> Json<Value> {
             "draftWorker": {"running": false},
             "reassessmentWorker": {"running": false},
             "completionWorker": {"running": false},
-            "workflowMonitor": {"enabled": state.monitor_enabled, "running": false}
+            "workflowMonitor": {"enabled": state.monitor_enabled, "running": state.monitor_task.as_ref().is_some_and(|task| !task.is_finished())}
         }
     }))
 }
 
-type EndpointError = (StatusCode, Json<Value>);
+pub(crate) type EndpointError = (StatusCode, Json<Value>);
 
-fn database_error(error: sqlx::Error) -> EndpointError {
+pub(crate) fn database_error(error: sqlx::Error) -> EndpointError {
     eprintln!(
-        "SEEFIX status query failed (database code {:?})",
+        "SEEFIX database operation failed (database code {:?})",
         error.as_database_error().and_then(|err| err.code())
     );
     (
@@ -100,11 +122,11 @@ fn database_error(error: sqlx::Error) -> EndpointError {
     )
 }
 
-fn missing_record(detail: &'static str) -> EndpointError {
+pub(crate) fn missing_record(detail: &'static str) -> EndpointError {
     (StatusCode::NOT_FOUND, Json(json!({"detail": detail})))
 }
 
-fn path_id(field: &'static str, value: &str) -> Result<Uuid, EndpointError> {
+pub(crate) fn path_id(field: &'static str, value: &str) -> Result<Uuid, EndpointError> {
     Uuid::parse_str(value).map_err(|_| {
         (
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -118,7 +140,7 @@ fn path_id(field: &'static str, value: &str) -> Result<Uuid, EndpointError> {
     })
 }
 
-fn timestamp(row: &PgRow, column: &str) -> Result<Option<String>, sqlx::Error> {
+pub(crate) fn timestamp(row: &PgRow, column: &str) -> Result<Option<String>, sqlx::Error> {
     let time: Option<DateTime<Utc>> = row.try_get(column)?;
     Ok(time.map(|time| {
         let precision = if time.timestamp_subsec_micros() == 0 {

@@ -1,4 +1,5 @@
 use seefix_agents_rust::{
+    assistant::AssistantSettings,
     http::{router, App},
     ollama::Ollama,
 };
@@ -76,19 +77,55 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         setting("SEEFIX_OLLAMA_MODEL", "qwen3-vl:2b-instruct-q4_K_M"),
         setting("SEEFIX_INFERENCE_SLOTS", "1").parse()?,
         Duration::from_secs(setting("SEEFIX_REQUEST_TIMEOUT_SECONDS", "180").parse()?),
-    )?;
-    let app = router(App {
-        db,
-        ollama: Arc::new(ollama),
-        api_key: require_api_key.then_some(api_key),
-        monitor_enabled: enabled("SEEFIX_WORKFLOW_MONITOR_ENABLED"),
-    });
-
+    )?
+    .with_max_interactive_waiters(setting("SEEFIX_ASSISTANT_MAX_WAITING", "4").parse()?);
+    let assistant = AssistantSettings {
+        timeout: Duration::from_secs(
+            setting("SEEFIX_ASSISTANT_TIMEOUT_SECONDS", "30")
+                .parse::<u64>()?
+                .max(1),
+        ),
+        queue_wait: Duration::from_secs(
+            setting("SEEFIX_ASSISTANT_QUEUE_WAIT_SECONDS", "10").parse::<u64>()?,
+        ),
+        max_output_tokens: setting("SEEFIX_ASSISTANT_MAX_OUTPUT_TOKENS", "384")
+            .parse::<u32>()?
+            .max(64),
+        model_context: setting("SEEFIX_MODEL_CONTEXT", "2048").parse::<u32>()?,
+        keep_alive: setting("SEEFIX_MODEL_KEEP_ALIVE", "15m"),
+    };
     let listener = tokio::net::TcpListener::bind((
         "127.0.0.1",
         setting("SEEFIX_RUST_PORT", "8000").parse::<u16>()?,
     ))
     .await?;
+    let monitor_enabled = enabled("SEEFIX_WORKFLOW_MONITOR_ENABLED");
+    let allow_workflow_writes = env::var("SEEFIX_RUST_ALLOW_WORKFLOW_WRITES").as_deref() == Ok("1");
+    let monitor_interval = Duration::from_secs(
+        setting("SEEFIX_WORKFLOW_MONITOR_SECONDS", "60")
+            .parse::<u64>()?
+            .max(1),
+    );
+    let monitor = (monitor_enabled && allow_workflow_writes)
+        .then(|| seefix_agents_rust::monitor::spawn(db.clone(), monitor_interval));
+    let app = router(App {
+        db,
+        assistant,
+        procurement: seefix_agents_rust::procurement::ProcurementSettings {
+            expected_days: setting("SEEFIX_PROCUREMENT_EXPECTED_DAYS", "3")
+                .parse::<i32>()?
+                .max(1),
+            followup_hours: setting("SEEFIX_PROCUREMENT_FOLLOWUP_HOURS", "24")
+                .parse::<i32>()?
+                .max(1),
+        },
+        ollama: Arc::new(ollama),
+        api_key: require_api_key.then_some(api_key),
+        monitor_enabled,
+        allow_workflow_writes,
+        monitor_task: monitor.as_ref().map(tokio::task::JoinHandle::abort_handle),
+    });
+
     eprintln!(
         "SEEFIX Rust diagnostics listening on {}",
         listener.local_addr()?

@@ -1,6 +1,6 @@
 # SEEFIX Agents Rust
 
-This migration increment provides read-only diagnostics and the report and work order completion status endpoints. The native workers and the remaining business endpoints are pending. See [MIGRATION_REPORT.md](MIGRATION_REPORT.md).
+The development service provides diagnostics, report and completion status, the fact-only assistant, procurement package preview, work-order previews and review, and workflow monitoring. The report, reassessment, draft, and completion workers remain pending. See [MIGRATION_REPORT.md](MIGRATION_REPORT.md).
 
 ## Start on an isolated test environment
 
@@ -9,7 +9,11 @@ This migration increment provides read-only diagnostics and the report and work 
 3. On Windows, run `run_windows.bat`. On Linux, set `SEEFIX_RUST_DEVELOPMENT_ONLY=1` and run `cargo run --release --locked`.
 4. Check `http://127.0.0.1:8000/health`. Diagnostics report `degraded` because the workers are inactive. Set `SEEFIX_RUST_PORT=8001` if port 8000 is occupied.
 
-Run `cargo test --locked` and `cargo build --release --locked`, or run `validate_windows.bat` on Windows.
+Run `cargo test --locked` and `cargo build --release --locked`, or run `validate_windows.bat` on Windows. The Windows validation command uses port 8000 for a smoke test and requires that port to be free.
+
+To test review persistence and workflow monitoring, set `SEEFIX_RUST_ALLOW_WORKFLOW_WRITES=1` with an isolated test database. `SEEFIX_WORKFLOW_MONITOR_ENABLED` controls the background monitor and `SEEFIX_WORKFLOW_MONITOR_SECONDS` sets its polling interval. The manual monitor route also requires the write opt-in.
+
+The PostgreSQL test needs a newly created loopback database named `seefix_workflow_test`. Set `SEEFIX_WORKFLOW_TEST_DATABASE_URL` and run `cargo test --locked --test postgres_workflows -- --ignored`. CI provisions its own PostgreSQL service for this test.
 
 ## Production cutover and rollback
 

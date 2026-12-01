@@ -2,32 +2,33 @@
 
 **Development only. Production readiness is pending.**
 
-The baseline is Rust commit `08fe750ecbb63606903809d50d89774b1f904f48`. The Python behavior examined comes from `ff2af6459985d82290bedd8838c43adb99e06862`.
+This migration continues from Rust commit `08fe750ecbb63606903809d50d89774b1f904f48`. The reference Python behavior comes from `ff2af6459985d82290bedd8838c43adb99e06862`.
 
-The native service uses Axum and Tokio on loopback port 8000 by default, one reusable Reqwest client for Ollama, and a lazy SQLx PostgreSQL pool. It implements the root and health routes and the authenticated report and completion status reads. The standalone image preprocessing module accepts JPEG, PNG and WebP, applies orientation and resizes to bounded dimensions. Inference workflows have yet to integrate it. The local launcher requires diagnostic mode and health always reports degraded.
+## Native implementations
+
+- Axum and Tokio on loopback port 8000 by default, shared Reqwest client, and SQLx PostgreSQL pooling.
+- Root and health, authenticated report and completion status, assistant, procurement package preview, both work-order previews, work-order review, and manual workflow monitoring.
+- The assistant uses API-supplied facts, validates model output, removes links from model prose, and supplies fallback responses. Ollama supports bounded context retries, prioritizes queued job calls over interactive calls, and logs load, prompt, and generation timings. The default model remains `qwen3-vl:2b-instruct-q4_K_M`.
+- Workflow monitor SQL runs in one transaction and serializes concurrent native passes. Work-order review writes variance and a deduplicated outbox event in the same transaction. Both writes require a development opt-in. The background monitor respects its existing enabled and interval settings once writes are enabled.
+- Standalone JPEG, PNG, and WebP preprocessing accepts orientation metadata and resizes images. Report and completion inference have yet to integrate it.
 
 ## Validation
 
 | Gate | Result |
 | --- | --- |
-| Rust test suite | 9 passed on Linux |
-| Locked release build | Passed on Linux |
-| HTTP contract and mock Ollama | Passed for authentication, UUID rejection status, bounded DB failure, health, model lookup and structured transport options |
-| Disposable PostgreSQL and Python parity | Eight matching HTTP status and JSON comparisons using the supplied schema, including populated report and completion status responses, microsecond timestamps, missing records, and rejected authentication |
-| API tests | 136 passed, 12 skipped by the suite |
-| Worker tests | 44 passed, 3 skipped by the suite |
-| Web admin tests | 216 passed |
-| Mobile reporter tests | 202 passed |
-| Windows startup | CI smoke test defined, execution pending |
-| Queue concurrency and attempt fencing | Pending native queue consumers |
-| Real Qwen benchmark and model parity | Pending native inference workflows |
+| Rust validation | 14 unit and HTTP tests passed, and the Linux release build passed |
+| Disposable PostgreSQL | Dedicated test passed for procurement package and work-order previews, overlapping Work Order reviews, deduplicated outbox writes, overlapping monitor calls, and rollback after a late SQL failure |
+| Python–Rust HTTP parity | Eight earlier read-path comparisons passed on the supplied schema. Eleven newer comparisons passed against isolated workflow fixtures and a mock Ollama server, excluding clock-dependent fields |
+| API-to-Rust compatibility | The unchanged Node API Agent client successfully called assistant, procurement package preview, procurement work-order preview, and monitoring |
+| Dependent baseline suites | API 136 passed and 12 skipped. Worker 44 passed and 3 skipped. Web admin 216 passed. Mobile reporter 202 passed. Live full-stack compatibility remains pending |
+| Windows startup | The original startup probe timed out. The corrected probe passed in GitHub Actions run 46569584942 for the diagnostic build |
+| Performance | The previous serial report-status benchmark passed. See [PERFORMANCE_BENCHMARK.md](PERFORMANCE_BENCHMARK.md). Real Qwen and full workflow performance remain unmeasured |
 
-The HTTP parity sample used PostgreSQL with a UTC session setting. Exact malformed-UUID error-body parity remains unverified. The populated completion fixture isolated status serialization from work-order lifecycle triggers. SQLx uses UTC for returned timestamps, so an existing non-UTC PostgreSQL session can produce a different offset string in Python. PostgreSQL URI configuration is supported in this increment. Libpq keyword DSNs and TLS against a configured production-equivalent certificate chain are unverified.
+The attached September schema predates `dbo.MaintenanceReviews` and newer work-order columns. Workflow validation used disposable fixtures matching the current query columns. Full-schema tests still require a current production-equivalent schema in an isolated database. Status timestamp parity was tested with UTC, and PostgreSQL keyword DSNs, exact malformed-UUID error-body parity, and deployment TLS are pending.
 
 ## Remaining production scope
 
-- Port report and completion processing, maintenance drafting, assessment regeneration and all four polling workers with durable transactions, retries and attempt fences.
-- Port procurement and clarification, work-order previews and review, workflow assistant, and monitoring.
-- Integrate validated image download, preprocessing, typed inspection safety policies, inference scheduling and corrective retries. Add stage and inference timing metrics and verify report prioritization against source fixtures.
-- Validate API-to-Agent calls and the full web and mobile workflows against the replacement. Validate current migrated database contracts and queue semantics with the API and worker suites against isolated databases.
-- Execute native Windows startup and end-to-end performance tests on the retained Qwen model. See [PERFORMANCE_BENCHMARK.md](PERFORMANCE_BENCHMARK.md) for the read-path baseline.
+- Port initial report and completion processing, maintenance drafting, assessment regeneration, and all four queue workers. Verify claims, stale recovery, backoff, retries, and attempt fencing against the migrated database.
+- Port procurement clarification and integrate image downloading, preprocessing, typed inspection and completion safety policy, prioritization, corrective structured-output prompts, and end-to-end metrics.
+- Validate the current database contracts and full API, worker, web, and mobile workflows with the replacement. Benchmark the retained Qwen model with the same inputs and settings on both services.
+- Keep the existing Python service in production pending those cutover gates.
