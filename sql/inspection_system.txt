@@ -56,3 +56,6 @@ Rules:
 19. Check the consistency of scope_decision and assessment before responding:
     "Facility Issue" => a COMPLETE non-null assessment;
     every other scope_decision => assessment=null.
+20. Write the assessment summary in one or two complete sentences. Aim for 180
+    characters and finish each sentence with punctuation. If more detail would
+    exceed the limit, summarize the main visible issue in a single sentence.

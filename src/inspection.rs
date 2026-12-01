@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 const SYSTEM: &str = include_str!("../sql/inspection_system.txt");
 const USER: &str = include_str!("../sql/inspection_user.txt");
 const RECHECK: &str = include_str!("../sql/inspection_recheck.txt");
-pub const VERSION: &str = "facility-inspection-v11-screening-foundation";
+pub const VERSION: &str = "facility-inspection-v12-complete-summary";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -74,6 +74,37 @@ impl Screening {
 
 fn within(text: &str, min: usize, max: usize) -> bool {
     (min..=max).contains(&text.chars().count())
+}
+
+fn readable_summary(summary: &str, category: &str) -> String {
+    let text = summary.trim();
+    for (index, mark) in text.match_indices(['.', '!', '?']).rev() {
+        let tail = text[index + mark.len()..].trim_start_matches(['"', '\'', '”', '’', ')']);
+        if !tail.is_empty() && !tail.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let word = text[..index]
+            .split_whitespace()
+            .next_back()
+            .unwrap_or_default();
+        // A decimal point, initial, abbreviation, or ellipsis can occur inside a sentence.
+        if mark == "."
+            && (word.ends_with('.')
+                || (word.len() == 1 && word.as_bytes()[0].is_ascii_alphabetic())
+                || [
+                    "e.g", "i.e", "etc", "no", "dr", "mr", "ms", "mrs", "st", "vs",
+                ]
+                .iter()
+                .any(|abbreviation| word.eq_ignore_ascii_case(abbreviation)))
+        {
+            continue;
+        }
+        let finished = &text[..text.len() - tail.len()];
+        if within(finished, 5, 240) {
+            return finished.to_owned();
+        }
+    }
+    format!("The image shows a potential facility issue classified as {category}. See the visible evidence for details.")
 }
 
 impl Assessment {
@@ -163,6 +194,7 @@ pub async fn infer(
         .await?;
     let should_analyze = result.assessment.is_some();
     let assessment = result.assessment.map(|assessment| {
+        let summary = readable_summary(&assessment.summary, &assessment.category);
         let flags = serde_json::to_value(&assessment.risk_flags).unwrap();
         let safety: Vec<_> = [
             ("immediate_danger", "Possible immediate danger is visible."),
@@ -175,7 +207,7 @@ pub async fn infer(
         ].into_iter().filter_map(|(key, label)| (flags[key] == true).then_some(label)).collect();
         let followup = assessment.needs_review.then_some("Can Maintenance Office staff inspect and confirm the affected area?");
         json!({
-            "category":assessment.category,"summary":assessment.summary,"observed_evidence":assessment.observed_evidence,
+            "category":assessment.category,"summary":summary,"observed_evidence":assessment.observed_evidence,
             "possible_causes":assessment.possible_causes,"safety_indicators":safety,"risk_flags":flags,
             "recommended_urgency":assessment.recommended_urgency,"urgency_reasons":[assessment.urgency_reason],
             "estimated_min_hours":assessment.estimated_min_hours,"estimated_max_hours":assessment.estimated_max_hours,
@@ -314,6 +346,36 @@ pub fn apply_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summary_keeps_complete_sentences_and_drops_trailing_fragments() {
+        let complete = "The staircase is in a state of severe structural damage, with debris and exposed concrete, indicating a critical maintenance issue that requires immediate attention. The wall above the staircase is also showing signs of structural damage.";
+        let clipped = format!("{complete} A");
+        let category = "Structural and Surface Damage";
+        assert_eq!(clipped.chars().count(), 240);
+        assert_eq!(readable_summary(&clipped, category), complete);
+        assert_eq!(readable_summary(complete, category), complete);
+        assert_eq!(
+            readable_summary("The crack is 3.5 mm wide. The edge of step No. 3", category),
+            "The crack is 3.5 mm wide."
+        );
+        assert_eq!(
+            readable_summary(
+                "The image shows damage behind the sign marked “Closed.” A",
+                category
+            ),
+            "The image shows damage behind the sign marked “Closed.”"
+        );
+    }
+
+    #[test]
+    fn summary_falls_back_to_classification_when_no_sentence_is_complete() {
+        let category = "Structural and Surface Damage";
+        let fallback = "The image shows a potential facility issue classified as Structural and Surface Damage. See the visible evidence for details.";
+        for incomplete in ["A crack along the", "Damage beside step No. 3", "Debris..."] {
+            assert_eq!(readable_summary(incomplete, category), fallback);
+        }
+    }
 
     #[test]
     fn safety_policy_and_priority_use_durable_context() {
