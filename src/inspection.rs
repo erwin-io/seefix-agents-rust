@@ -5,28 +5,15 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 
 const SYSTEM: &str = include_str!("../sql/inspection_system.txt");
-const SCOPE_SUMMARY_GUIDANCE: &str =
-    "Summary: one or two complete sentences, aim under 180 characters.";
-const DETAIL_SUMMARY_GUIDANCE: &str = "Write an informative summary describing affected components, visible condition, surrounding details and visible impact on access or use. Prefer two or three complete sentences, roughly 200–350 characters when supported (maximum 420). Distinguish visible facts from possible risks; do not predict hidden structural failure or invent details. Simple issues may need fewer sentences.";
 const SCOPE: &str = include_str!("../sql/inspection_scope.txt");
 const USER: &str = include_str!("../sql/inspection_user.txt");
 const RECHECK: &str = include_str!("../sql/inspection_recheck.txt");
 const MULTIPLE_PHOTOS: &str = "Assess every attached photo together; the first is the primary view. A visible issue in any photo can establish a maintenance issue. Classify the most safety-relevant issue, retain all relevant risk flags, and use photo numbers when useful. Clean or unrelated photos cannot negate a visible hazard.";
-pub const VERSION: &str = "facility-inspection-v17-descriptive-summary";
-const SUMMARY_MAX_CHARS: usize = 420;
-
-fn system_prompt(detailed: bool) -> String {
-    SYSTEM.replace(
-        "{{SUMMARY_GUIDANCE}}",
-        if detailed {
-            DETAIL_SUMMARY_GUIDANCE
-        } else {
-            SCOPE_SUMMARY_GUIDANCE
-        },
-    )
-}
+pub const VERSION: &str = "facility-inspection-v18-shared-prompt-evidence-summary";
+const DISPLAY_SUMMARY_MAX_CHARS: usize = 420;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -142,11 +129,101 @@ fn readable_summary(summary: &str, category: &str) -> String {
             continue;
         }
         let finished = &text[..text.len() - tail.len()];
-        if within(finished, 5, SUMMARY_MAX_CHARS) {
+        if within(finished, 5, 240) {
             return finished.to_owned();
         }
     }
     format!("The image shows a potential facility issue classified as {category}. See the visible evidence for details.")
+}
+
+fn comparison_words(text: &str) -> HashSet<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .filter(|word| {
+            !matches!(
+                word.as_str(),
+                "a" | "an"
+                    | "the"
+                    | "is"
+                    | "are"
+                    | "was"
+                    | "were"
+                    | "of"
+                    | "on"
+                    | "in"
+                    | "at"
+                    | "and"
+                    | "with"
+                    | "visible"
+                    | "shows"
+            )
+        })
+        .collect()
+}
+
+// Reuse findings already generated in the detailed assessment. Do not ask
+// Ollama to repeat them in a longer summary or invent any new observation.
+fn informative_summary(summary: &str, category: &str, evidence: &[String]) -> String {
+    let base = readable_summary(summary, category);
+    let mut words = comparison_words(&base);
+    let mut additional = Vec::<String>::new();
+    for observation in evidence {
+        let text = observation.split_whitespace().collect::<Vec<_>>().join(" ");
+        if text.is_empty() || text.ends_with("...") || text.ends_with('…') {
+            continue;
+        }
+        let text = text.trim_end_matches(['.', ',', ';', ':', '!', '?']).trim();
+        let last = text
+            .split_whitespace()
+            .next_back()
+            .unwrap_or_default()
+            .to_lowercase();
+        if matches!(
+            last.as_str(),
+            "a" | "an"
+                | "the"
+                | "and"
+                | "or"
+                | "of"
+                | "with"
+                | "to"
+                | "in"
+                | "on"
+                | "for"
+                | "is"
+                | "are"
+                | "be"
+                | "that"
+                | "which"
+                | "from"
+        ) {
+            continue;
+        }
+        let new_words = comparison_words(text);
+        if new_words.is_empty() || new_words.is_subset(&words) {
+            continue;
+        }
+        let mut candidate = additional.clone();
+        candidate.push(text.to_owned());
+        let combined = format!(
+            "{base} Additional visible evidence: {}.",
+            candidate.join("; ")
+        );
+        if combined.chars().count() > DISPLAY_SUMMARY_MAX_CHARS {
+            continue;
+        }
+        additional = candidate;
+        words.extend(new_words);
+    }
+    if additional.is_empty() {
+        base
+    } else {
+        format!(
+            "{base} Additional visible evidence: {}.",
+            additional.join("; ")
+        )
+    }
 }
 
 impl Assessment {
@@ -156,7 +233,7 @@ impl Assessment {
 
     fn fully_valid(&self) -> bool {
         self.valid()
-            && within(&self.summary, 5, SUMMARY_MAX_CHARS)
+            && within(&self.summary, 5, 240)
             && (1..=4).contains(&self.observed_evidence.len())
             && self.possible_causes.len() <= 2
             && within(&self.urgency_reason, 3, 240)
@@ -190,7 +267,7 @@ pub async fn infer(
     tokens: u32,
     keep_alive: &str,
 ) -> crate::report_engine::Result<Value> {
-    let messages = |prompt: &str, include_metadata: bool, detailed: bool| {
+    let messages = |prompt: &str, include_metadata: bool| {
         let mut content = if images.len() > 1 {
             format!("{MULTIPLE_PHOTOS}\n\n{prompt}")
         } else {
@@ -205,21 +282,21 @@ pub async fn infer(
             content.push_str(&metadata.to_string());
         }
         json!([
-            {"role":"system","content":system_prompt(detailed)},
+            {"role":"system","content":SYSTEM},
             {"role":"user","content":content,"images":images}
         ])
     };
     let scope = ollama
         .structured_chat(
             ChatRequest {
-                messages: messages(SCOPE, true, false),
+                messages: messages(SCOPE, true),
                 schema: serde_json::from_str(include_str!("../sql/inspection_scope_schema.json"))?,
                 context,
                 tokens: tokens.min(256),
                 keep_alive,
             },
             validate_scope,
-            |_| Some(messages(&format!("{SCOPE}\nPrevious output was incomplete; re-examine the photos and fill every field."), false, false)),
+            |_| Some(messages(&format!("{SCOPE}\nPrevious output was incomplete; re-examine the photos and fill every field."), false)),
         )
         .await?;
     let decision = scope.decision();
@@ -229,14 +306,14 @@ pub async fn infer(
         let mut result = ollama
             .structured_chat(
                 ChatRequest {
-                    messages: messages(USER, true, true),
+                    messages: messages(USER, true),
                     schema: serde_json::from_str(include_str!("../sql/inspection_schema.json"))?,
                     context,
                     tokens,
                     keep_alive,
                 },
                 validate_assessment,
-                |_| Some(messages(RECHECK, false, true)),
+                |_| Some(messages(RECHECK, false)),
             )
             .await?;
         // Never erase the positively observed access obstruction during the detailed pass.
@@ -252,7 +329,7 @@ pub async fn infer(
         None
     };
     let assessment = detailed.map(|assessment| {
-        let summary = readable_summary(&assessment.summary, &assessment.category);
+        let summary = informative_summary(&assessment.summary, &assessment.category, &assessment.observed_evidence);
         let flags = serde_json::to_value(&assessment.risk_flags).unwrap();
         let safety: Vec<_> = [
             ("immediate_danger", "Possible immediate danger is visible."),
@@ -406,36 +483,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn richer_summary_is_only_requested_for_detailed_assessment() {
-        assert_eq!(SYSTEM.matches("{{SUMMARY_GUIDANCE}}").count(), 1);
-        assert!(system_prompt(false).contains(SCOPE_SUMMARY_GUIDANCE));
-        assert!(!system_prompt(false).contains(DETAIL_SUMMARY_GUIDANCE));
-        assert!(system_prompt(true).contains(DETAIL_SUMMARY_GUIDANCE));
-        assert!(!system_prompt(true).contains(SCOPE_SUMMARY_GUIDANCE));
-        let schema: Value =
-            serde_json::from_str(include_str!("../sql/inspection_schema.json")).unwrap();
+    fn summary_reuses_distinct_evidence_without_new_model_text() {
+        let summary = "The staircase is blocked with rubble.";
+        let evidence = [
+            "Rubble on the staircase.",
+            "Missing wall surface material beside the green railing.",
+            "Missing wall surface material beside the green railing.",
+            "Broken concrete and",
+        ]
+        .map(str::to_owned);
         assert_eq!(
-            schema["properties"]["summary"]["maxLength"],
-            SUMMARY_MAX_CHARS
+            informative_summary(summary, "Structural and Surface Damage", &evidence),
+            "The staircase is blocked with rubble. Additional visible evidence: Missing wall surface material beside the green railing."
         );
     }
 
     #[test]
-    fn descriptive_summary_preserves_long_complete_text() {
-        let summary = "Broken concrete and fragments of wall material are scattered across the staircase and landing. The wall beside the green railing shows exposed and missing surface material, while the railing remains visible. The accumulated rubble covers several stair treads and obstructs normal access.";
-        assert!(summary.chars().count() > 240);
-        assert!(summary.chars().count() < SUMMARY_MAX_CHARS);
+    fn summary_does_not_cut_evidence_to_fit_display_limit() {
+        let summary = "Debris obstructs the staircase.";
+        let evidence = vec![
+            "Long visible observation ".repeat(30),
+            "Railing remains visible.".to_owned(),
+        ];
+        let result = informative_summary(summary, "Structural and Surface Damage", &evidence);
         assert_eq!(
-            readable_summary(summary, "Structural and Surface Damage"),
-            summary
+            result,
+            "Debris obstructs the staircase. Additional visible evidence: Railing remains visible."
         );
-        assert_eq!(
-            readable_summary(
-                &format!("{summary} The area also"),
-                "Structural and Surface Damage"
-            ),
-            summary
-        );
+        assert!(result.chars().count() <= DISPLAY_SUMMARY_MAX_CHARS);
     }
 
     #[test]
