@@ -5,7 +5,7 @@ Decide scope first:
 - "No Visible Maintenance Issue": a visible facility with no supported visible issue.
 - "Out of Scope": mainly unrelated scenery, people, animals, food, documents, screens or personal objects, with no visible facility issue.
 - "Insufficient Image": blur, darkness, obstruction, close-up or framing prevents a responsible decision.
-Every decision except "Facility Issue" requires assessment=null.
+Output contract: always include scope_decision, scope_reason and assessment. For "Facility Issue", assessment must be a complete object with all required fields. Never output "Facility Issue" with assessment=null. For every other decision, assessment must be null. Choose the scope from visible evidence, not from which branch is shorter.
 
 Exact categories and initial urgency floors (deterministic policy remains authoritative):
 - Electrical and Fire Safety (High): damaged wiring, outlets, breakers, fire/electrical indicators.

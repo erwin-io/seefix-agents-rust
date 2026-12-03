@@ -126,15 +126,6 @@
       },
       "type": "object"
     },
-    "ScopeDecision": {
-      "enum": [
-        "Facility Issue",
-        "No Visible Maintenance Issue",
-        "Out of Scope",
-        "Insufficient Image"
-      ],
-      "type": "string"
-    },
     "Urgency": {
       "enum": [
         "Low",
@@ -145,37 +136,72 @@
       "type": "string"
     }
   },
-  "additionalProperties": false,
-  "properties": {
-    "scope_decision": {
-      "$ref": "#/$defs/ScopeDecision"
-    },
-    "scope_reason": {
-      "maxLength": 300,
-      "minLength": 5,
-      "type": "string"
-    },
-    "detected_subjects": {
-      "items": {
-        "type": "string"
-      },
-      "maxItems": 6,
-      "type": "array"
-    },
-    "assessment": {
-      "anyOf": [
-        {
-          "$ref": "#/$defs/ModelAssessment"
+  "anyOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "scope_decision": {
+          "type": "string",
+          "enum": [
+            "Facility Issue"
+          ]
         },
-        {
+        "scope_reason": {
+          "maxLength": 300,
+          "minLength": 5,
+          "type": "string"
+        },
+        "detected_subjects": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 6,
+          "type": "array"
+        },
+        "assessment": {
+          "$ref": "#/$defs/ModelAssessment"
+        }
+      },
+      "required": [
+        "scope_decision",
+        "scope_reason",
+        "assessment"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "scope_decision": {
+          "type": "string",
+          "enum": [
+            "No Visible Maintenance Issue",
+            "Out of Scope",
+            "Insufficient Image"
+          ]
+        },
+        "scope_reason": {
+          "maxLength": 300,
+          "minLength": 5,
+          "type": "string"
+        },
+        "detected_subjects": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 6,
+          "type": "array"
+        },
+        "assessment": {
           "type": "null"
         }
+      },
+      "required": [
+        "scope_decision",
+        "scope_reason",
+        "assessment"
       ]
     }
-  },
-  "required": [
-    "scope_decision",
-    "scope_reason"
-  ],
-  "type": "object"
+  ]
 }

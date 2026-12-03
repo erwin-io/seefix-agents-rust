@@ -12,4 +12,5 @@ Choose the scope based on actual visible evidence, not on the existence of a fac
   scope_decision="Out of Scope" and assessment=null.
 
 Do not invent damage, cracks, debris, obstruction, or repairs.
+The previous response was invalid. Make a fresh decision from the images. Include scope_decision, scope_reason and assessment explicitly. If the scope is Facility Issue, fill every required assessment field; otherwise assessment MUST be null. Never choose a different scope merely to avoid filling the assessment.
 Return precisely one JSON object conforming to the supplied schema.

@@ -10,7 +10,7 @@ const SYSTEM: &str = include_str!("../sql/inspection_system.txt");
 const USER: &str = include_str!("../sql/inspection_user.txt");
 const RECHECK: &str = include_str!("../sql/inspection_recheck.txt");
 const MULTIPLE_PHOTOS: &str = "Assess every attached photo together; the first is the primary view. A visible issue in any photo can establish Facility Issue. Classify the most safety-relevant issue, retain all relevant risk flags, and use photo numbers when useful. Clean or unrelated photos cannot negate a visible hazard.";
-pub const VERSION: &str = "facility-inspection-v14-compact-multiple-photos";
+pub const VERSION: &str = "facility-inspection-v15-consistent-screening";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -75,6 +75,41 @@ impl Screening {
 
 fn within(text: &str, min: usize, max: usize) -> bool {
     (min..=max).contains(&text.chars().count())
+}
+
+fn validate_screening(raw: &str) -> Option<Screening> {
+    let Some(value) = model_json::parse::<Value>(raw) else {
+        eprintln!("SEEFIX screening response rejected: invalid JSON");
+        return None;
+    };
+    let scope = match value["scope_decision"].as_str() {
+        Some("Facility Issue") => "Facility Issue",
+        Some("No Visible Maintenance Issue") => "No Visible Maintenance Issue",
+        Some("Out of Scope") => "Out of Scope",
+        Some("Insufficient Image") => "Insufficient Image",
+        _ => "missing or invalid",
+    };
+    let shape = match value.get("assessment") {
+        None => "missing",
+        Some(Value::Null) => "null",
+        Some(Value::Object(_)) => "object",
+        _ => "invalid",
+    };
+    let parsed = serde_json::from_value::<Screening>(value)
+        .ok()
+        .filter(|screening| {
+            shape != "missing"
+                && screening.valid()
+                && screening
+                    .assessment
+                    .as_ref()
+                    .is_none_or(Assessment::fully_valid)
+        });
+    if parsed.is_none() {
+        // Record only controlled structural labels, never the reporter's data or model text.
+        eprintln!("SEEFIX screening response rejected: scope={scope:?} assessment_shape={shape}");
+    }
+    parsed
 }
 
 fn readable_summary(summary: &str, category: &str) -> String {
@@ -172,15 +207,6 @@ pub async fn infer(
     } else {
         USER.to_owned()
     };
-    let validate = |raw: &str| {
-        model_json::parse::<Screening>(raw).filter(|screening| {
-            screening.valid()
-                && screening
-                    .assessment
-                    .as_ref()
-                    .is_none_or(Assessment::fully_valid)
-        })
-    };
     let result = ollama
         .structured_chat(
             ChatRequest {
@@ -190,11 +216,12 @@ pub async fn infer(
                 tokens,
                 keep_alive,
             },
-            validate,
+            validate_screening,
             |raw| {
                 let value = model_json::parse::<Value>(raw)?;
-                let visible = value["scope_decision"].as_str()? == "Facility Issue";
-                (visible == value["assessment"].is_null()).then(|| messages(RECHECK))
+                // A parsed but invalid screening decision must be re-examined against
+                // the photos, not repaired by guessing missing visual findings.
+                value.is_object().then(|| messages(RECHECK))
             },
         )
         .await?;
@@ -352,6 +379,43 @@ pub fn apply_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screening_accepts_only_consistent_scope_and_assessment() {
+        let assessment = json!({
+            "category":"Structural and Surface Damage",
+            "summary":"A crack is visible in the wall.",
+            "observed_evidence":["A visible wall crack."],
+            "recommended_urgency":"Medium",
+            "urgency_reason":"Visible surface damage.",
+            "estimated_min_hours":1,
+            "estimated_max_hours":4,
+            "analysis_certainty":"Medium",
+            "needs_review":true,
+            "risk_flags":{"structural_instability_indicator":true}
+        });
+        let response = |scope: &str, assessment: Value| json!({"scope_decision":scope,"scope_reason":"Visual inspection of the attached photo.","assessment":assessment});
+        assert!(
+            validate_screening(&response("Facility Issue", assessment.clone()).to_string())
+                .is_some()
+        );
+        for scope in [
+            "No Visible Maintenance Issue",
+            "Out of Scope",
+            "Insufficient Image",
+        ] {
+            assert!(validate_screening(&response(scope, Value::Null).to_string()).is_some());
+            assert!(validate_screening(&response(scope, assessment.clone()).to_string()).is_none());
+        }
+        for invalid in [
+            response("Facility Issue", Value::Null),
+            response("Facility Issue", json!({})),
+            json!({"scope_decision":"Facility Issue","scope_reason":"Visible damage."}),
+            json!({"scope_decision":"Out of Scope","scope_reason":"Unrelated image."}),
+        ] {
+            assert!(validate_screening(&invalid.to_string()).is_none());
+        }
+    }
 
     #[test]
     fn summary_keeps_complete_sentences_and_drops_trailing_fragments() {
