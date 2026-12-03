@@ -193,6 +193,10 @@ async fn assessment_sends_all_photos_together_in_each_stage_and_preserves_hazard
             let response = match received.fetch_add(1, Ordering::SeqCst) {
                 0 => {
                     assert_eq!(body["options"]["num_predict"], 256);
+                    assert!(body["messages"][0]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("aim under 180 characters"));
                     assert_eq!(
                         body["format"]["properties"]["visible_damage"]["type"],
                         "boolean"
@@ -204,6 +208,11 @@ async fn assessment_sends_all_photos_together_in_each_stage_and_preserves_hazard
                 }
                 1 => {
                     assert_eq!(body["options"]["num_predict"], 768);
+                    assert_eq!(body["format"]["properties"]["summary"]["maxLength"], 420);
+                    assert!(body["messages"][0]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("200–350 characters"));
                     assert_eq!(body["format"]["type"], "object");
                     assert!(body["format"].get("anyOf").is_none());
                     assert!(body["format"]["required"]

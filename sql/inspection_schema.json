@@ -5,7 +5,7 @@
       "$ref": "#/$defs/FacilityCategory"
     },
     "summary": {
-      "maxLength": 240,
+      "maxLength": 420,
       "minLength": 5,
       "type": "string"
     },

@@ -7,11 +7,26 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 const SYSTEM: &str = include_str!("../sql/inspection_system.txt");
+const SCOPE_SUMMARY_GUIDANCE: &str =
+    "Summary: one or two complete sentences, aim under 180 characters.";
+const DETAIL_SUMMARY_GUIDANCE: &str = "Write an informative summary describing affected components, visible condition, surrounding details and visible impact on access or use. Prefer two or three complete sentences, roughly 200–350 characters when supported (maximum 420). Distinguish visible facts from possible risks; do not predict hidden structural failure or invent details. Simple issues may need fewer sentences.";
 const SCOPE: &str = include_str!("../sql/inspection_scope.txt");
 const USER: &str = include_str!("../sql/inspection_user.txt");
 const RECHECK: &str = include_str!("../sql/inspection_recheck.txt");
 const MULTIPLE_PHOTOS: &str = "Assess every attached photo together; the first is the primary view. A visible issue in any photo can establish a maintenance issue. Classify the most safety-relevant issue, retain all relevant risk flags, and use photo numbers when useful. Clean or unrelated photos cannot negate a visible hazard.";
-pub const VERSION: &str = "facility-inspection-v16-evidence-first";
+pub const VERSION: &str = "facility-inspection-v17-descriptive-summary";
+const SUMMARY_MAX_CHARS: usize = 420;
+
+fn system_prompt(detailed: bool) -> String {
+    SYSTEM.replace(
+        "{{SUMMARY_GUIDANCE}}",
+        if detailed {
+            DETAIL_SUMMARY_GUIDANCE
+        } else {
+            SCOPE_SUMMARY_GUIDANCE
+        },
+    )
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -127,7 +142,7 @@ fn readable_summary(summary: &str, category: &str) -> String {
             continue;
         }
         let finished = &text[..text.len() - tail.len()];
-        if within(finished, 5, 240) {
+        if within(finished, 5, SUMMARY_MAX_CHARS) {
             return finished.to_owned();
         }
     }
@@ -141,7 +156,7 @@ impl Assessment {
 
     fn fully_valid(&self) -> bool {
         self.valid()
-            && within(&self.summary, 5, 240)
+            && within(&self.summary, 5, SUMMARY_MAX_CHARS)
             && (1..=4).contains(&self.observed_evidence.len())
             && self.possible_causes.len() <= 2
             && within(&self.urgency_reason, 3, 240)
@@ -175,7 +190,7 @@ pub async fn infer(
     tokens: u32,
     keep_alive: &str,
 ) -> crate::report_engine::Result<Value> {
-    let messages = |prompt: &str, include_metadata: bool| {
+    let messages = |prompt: &str, include_metadata: bool, detailed: bool| {
         let mut content = if images.len() > 1 {
             format!("{MULTIPLE_PHOTOS}\n\n{prompt}")
         } else {
@@ -190,21 +205,21 @@ pub async fn infer(
             content.push_str(&metadata.to_string());
         }
         json!([
-            {"role":"system","content":SYSTEM},
+            {"role":"system","content":system_prompt(detailed)},
             {"role":"user","content":content,"images":images}
         ])
     };
     let scope = ollama
         .structured_chat(
             ChatRequest {
-                messages: messages(SCOPE, true),
+                messages: messages(SCOPE, true, false),
                 schema: serde_json::from_str(include_str!("../sql/inspection_scope_schema.json"))?,
                 context,
                 tokens: tokens.min(256),
                 keep_alive,
             },
             validate_scope,
-            |_| Some(messages(&format!("{SCOPE}\nPrevious output was incomplete; re-examine the photos and fill every field."), false)),
+            |_| Some(messages(&format!("{SCOPE}\nPrevious output was incomplete; re-examine the photos and fill every field."), false, false)),
         )
         .await?;
     let decision = scope.decision();
@@ -214,14 +229,14 @@ pub async fn infer(
         let mut result = ollama
             .structured_chat(
                 ChatRequest {
-                    messages: messages(USER, true),
+                    messages: messages(USER, true, true),
                     schema: serde_json::from_str(include_str!("../sql/inspection_schema.json"))?,
                     context,
                     tokens,
                     keep_alive,
                 },
                 validate_assessment,
-                |_| Some(messages(RECHECK, false)),
+                |_| Some(messages(RECHECK, false, true)),
             )
             .await?;
         // Never erase the positively observed access obstruction during the detailed pass.
@@ -389,6 +404,39 @@ pub fn apply_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn richer_summary_is_only_requested_for_detailed_assessment() {
+        assert_eq!(SYSTEM.matches("{{SUMMARY_GUIDANCE}}").count(), 1);
+        assert!(system_prompt(false).contains(SCOPE_SUMMARY_GUIDANCE));
+        assert!(!system_prompt(false).contains(DETAIL_SUMMARY_GUIDANCE));
+        assert!(system_prompt(true).contains(DETAIL_SUMMARY_GUIDANCE));
+        assert!(!system_prompt(true).contains(SCOPE_SUMMARY_GUIDANCE));
+        let schema: Value =
+            serde_json::from_str(include_str!("../sql/inspection_schema.json")).unwrap();
+        assert_eq!(
+            schema["properties"]["summary"]["maxLength"],
+            SUMMARY_MAX_CHARS
+        );
+    }
+
+    #[test]
+    fn descriptive_summary_preserves_long_complete_text() {
+        let summary = "Broken concrete and fragments of wall material are scattered across the staircase and landing. The wall beside the green railing shows exposed and missing surface material, while the railing remains visible. The accumulated rubble covers several stair treads and obstructs normal access.";
+        assert!(summary.chars().count() > 240);
+        assert!(summary.chars().count() < SUMMARY_MAX_CHARS);
+        assert_eq!(
+            readable_summary(summary, "Structural and Surface Damage"),
+            summary
+        );
+        assert_eq!(
+            readable_summary(
+                &format!("{summary} The area also"),
+                "Structural and Surface Damage"
+            ),
+            summary
+        );
+    }
 
     #[test]
     fn scope_is_derived_from_visible_evidence_not_model_label() {
