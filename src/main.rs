@@ -191,6 +191,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             downloader,
             context: assistant.model_context,
             tokens: model_output_tokens,
+            multi_photo_max_dimension: setting("SEEFIX_REPORT_MULTI_PHOTO_MAX_DIMENSION", "384")
+                .parse::<u32>()?
+                .max(1),
             keep_alive: assistant.keep_alive.clone(),
             thresholds: [
                 setting("SEEFIX_RECURRENCE_THRESHOLD", "2")

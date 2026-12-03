@@ -1,11 +1,1 @@
-Inspect the attached report photos and return the complete SEEFIX structured result.
-
-If a visible facility issue exists, choose one of the eight allowed categories, describe concise visible evidence, include no more than two possible causes, provide a cautious preliminary repair-hour range, and flag visible safety indicators.
-
-If there is no visible issue, the image is out of scope, or the image is insufficient, choose the matching scope decision and set assessment to null.
-
-Important: a normal, undamaged campus feature is not itself a maintenance issue.
-The photograph overrides unsupported visual claims, but cannot disprove hidden
-conditions reported by the user. Do not invent a defect or accuse the reporter.
-
-Return JSON only.
+Inspect the attached report photos. Return the structured screening result using the rules above. Describe only visible evidence, preserve all relevant risk flags, and use concise complete sentences.

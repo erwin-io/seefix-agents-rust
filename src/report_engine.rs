@@ -1,8 +1,11 @@
-use crate::{inspection, ollama::Ollama, remote_image::ImageDownloader, scoring};
+use crate::{
+    image_processing::PreparedImage, inspection, ollama::Ollama, remote_image::ImageDownloader,
+    scoring,
+};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use sqlx::{PgPool, Postgres, Row, Transaction};
-use std::{error::Error, sync::Arc, time::Instant};
+use std::{collections::HashSet, error::Error, sync::Arc, time::Instant};
 use uuid::Uuid;
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -13,6 +16,7 @@ pub struct EngineState {
     pub downloader: ImageDownloader,
     pub context: u32,
     pub tokens: u32,
+    pub multi_photo_max_dimension: u32,
     pub keep_alive: String,
     pub thresholds: [i32; 4],
 }
@@ -27,7 +31,9 @@ impl EngineState {
     }
 
     pub async fn assess(&self, report: Uuid) -> Result<(Value, Value)> {
+        let total_started = Instant::now();
         let bundle = self.bundle(report).await?;
+        let bundle_ms = total_started.elapsed().as_millis();
         let photos = bundle["Images"]
             .as_array()
             .filter(|photos| !photos.is_empty())
@@ -36,8 +42,17 @@ impl EngineState {
             .iter()
             .map(|photo| photo.as_str().ok_or("Report image URL is invalid."))
             .collect::<std::result::Result<_, _>>()?;
-        let prepared = self.downloader.prepare_many(&urls).await?;
+        let urls = distinct_urls(&urls);
+        let prepared = if urls.len() > 1 {
+            self.downloader
+                .limited_to(self.multi_photo_max_dimension)
+                .prepare_many(&urls)
+                .await?
+        } else {
+            self.downloader.prepare_many(&urls).await?
+        };
         let started = Instant::now();
+        let preparation_ms = total_started.elapsed().as_millis() - bundle_ms;
         let mut metadata = json!({});
         for (key, column) in [
             ("reportNo", "ReportNo"),
@@ -54,13 +69,12 @@ impl EngineState {
             }
         }
         let primary = &prepared[0];
-        let images: Vec<_> = prepared
-            .iter()
-            .map(|photo| STANDARD.encode(&photo.jpeg_bytes))
-            .collect();
+        let images = distinct_evidence(&prepared);
         eprintln!(
-            "SEEFIX report assessment report_id={report} image_count={}",
-            images.len()
+            "SEEFIX report assessment report_id={report} image_count={} submitted_image_count={} image_max_dimension={} output_tokens={} bundle_ms={bundle_ms} preparation_ms={preparation_ms}",
+            images.len(), photos.len(),
+            prepared.iter().map(|photo| photo.processed_width.max(photo.processed_height)).max().unwrap_or_default(),
+            self.tokens
         );
         let mut result = inspection::infer(
             &self.ollama,
@@ -75,6 +89,7 @@ impl EngineState {
         result["model_id"] = json!(self.ollama.model);
         result["prompt_version"] = json!(inspection::VERSION);
         result["image_count"] = json!(images.len());
+        result["submitted_image_count"] = json!(photos.len());
         result["original_width"] = json!(primary.original_width);
         result["original_height"] = json!(primary.original_height);
         result["processed_width"] = json!(primary.processed_width);
@@ -107,6 +122,10 @@ impl EngineState {
                 }
             }
         }
+        eprintln!(
+            "SEEFIX report assessment ready report_id={report} inference_and_queue_ms={} total_ms={}",
+            result["processing_time_ms"], total_started.elapsed().as_millis()
+        );
         Ok((result, knowledge))
     }
 
@@ -325,6 +344,61 @@ impl EngineState {
         }
         tx.commit().await?;
         Ok(())
+    }
+}
+
+fn distinct_urls<'a>(urls: &[&'a str]) -> Vec<&'a str> {
+    let mut seen = HashSet::new();
+    urls.iter()
+        .copied()
+        .filter(|url| seen.insert(*url))
+        .collect()
+}
+
+fn distinct_evidence(prepared: &[PreparedImage]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    prepared
+        .iter()
+        .filter(|photo| seen.insert(photo.jpeg_bytes.as_slice()))
+        .map(|photo| STANDARD.encode(&photo.jpeg_bytes))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_report_urls_keep_primary_first() {
+        assert_eq!(
+            distinct_urls(&["primary", "second", "primary", "third"]),
+            vec!["primary", "second", "third"]
+        );
+    }
+
+    #[test]
+    fn identical_report_evidence_is_sent_once_but_distinct_views_are_retained() {
+        let photo = |bytes: &[u8]| PreparedImage {
+            jpeg_bytes: bytes.to_vec(),
+            original_width: 512,
+            original_height: 512,
+            processed_width: 384,
+            processed_height: 384,
+        };
+        let prepared = [
+            photo(b"primary"),
+            photo(b"another"),
+            photo(b"primary"),
+            photo(b"last"),
+        ];
+        assert_eq!(
+            distinct_evidence(&prepared),
+            vec![
+                STANDARD.encode(b"primary"),
+                STANDARD.encode(b"another"),
+                STANDARD.encode(b"last")
+            ]
+        );
     }
 }
 

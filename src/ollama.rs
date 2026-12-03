@@ -125,10 +125,16 @@ impl Ollama {
         request: ChatRequest<'_>,
         timeout: Duration,
     ) -> TransportResult<Value> {
+        let queued_at = Instant::now();
         let _slot = Slot {
             permit: Some(self.slots.acquire().await?),
             released: &self.slot_released,
         };
+        eprintln!(
+            "SEEFIX Ollama slot acquired queue_wait_ms={} output_tokens={}",
+            queued_at.elapsed().as_millis(),
+            request.tokens
+        );
         self.send(request, timeout).await
     }
 
@@ -196,10 +202,15 @@ impl Ollama {
             {"role": "system", "content": REPAIR},
             {"role": "user", "content": format!("The following response did not match the schema. Repair its JSON shape without adding facts.\n{}", json!(previous))}
         ]);
+        let recheck = semantic_recheck(raw);
+        eprintln!(
+            "SEEFIX Ollama corrective retry visual_recheck={}",
+            recheck.is_some()
+        );
         let second = self
             .queued_chat(
                 ChatRequest {
-                    messages: semantic_recheck(raw).unwrap_or(repair),
+                    messages: recheck.unwrap_or(repair),
                     schema,
                     context,
                     tokens,
