@@ -1,0 +1,43 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "detected_subjects": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "maxLength": 60
+      },
+      "maxItems": 4
+    },
+    "facility_visible": {
+      "type": "boolean"
+    },
+    "image_usable": {
+      "type": "boolean"
+    },
+    "visible_damage": {
+      "type": "boolean"
+    },
+    "blocked_access": {
+      "type": "boolean"
+    },
+    "other_maintenance_issue": {
+      "type": "boolean"
+    },
+    "scope_reason": {
+      "type": "string",
+      "minLength": 5,
+      "maxLength": 180
+    }
+  },
+  "required": [
+    "detected_subjects",
+    "facility_visible",
+    "image_usable",
+    "visible_damage",
+    "blocked_access",
+    "other_maintenance_issue",
+    "scope_reason"
+  ]
+}

@@ -149,42 +149,72 @@ async fn ollama_chat_sends_schema_and_residency_options() {
     assert_eq!(reply["message"]["content"], "{\"summary\":\"fixture\"}");
 }
 
+fn scope_fixture(facility: bool, usable: bool, damage: bool, blocked: bool) -> Value {
+    json!({
+        "detected_subjects":["stairway","rubble"],
+        "facility_visible":facility,"image_usable":usable,
+        "visible_damage":damage,"blocked_access":blocked,"other_maintenance_issue":false,
+        "scope_reason":"Visual features were inspected."
+    })
+}
+
+fn assessment_fixture() -> Value {
+    json!({
+        "category":"Structural and Surface Damage",
+        "summary":"Rubble and damage are visible on the stairs.",
+        "observed_evidence":["The stairway is obstructed by rubble."],
+        "risk_flags":{"structural_instability_indicator":true},
+        "recommended_urgency":"High",
+        "urgency_reason":"Visible damage requires inspection.",
+        "estimated_min_hours":2,
+        "estimated_max_hours":4,
+        "analysis_certainty":"Medium",
+        "needs_review":false
+    })
+}
+
 #[tokio::test]
-async fn assessment_sends_all_photos_in_one_request() {
+async fn assessment_sends_all_photos_together_in_each_stage_and_preserves_hazards() {
     use axum::{routing::post, Json, Router};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let photos = ["cGhvdG8x", "cGhvdG8y", "cGhvdG8z", "cGhvdG80", "cGhvdG81"].map(str::to_owned);
     let expected = photos.clone();
     let calls = Arc::new(AtomicUsize::new(0));
-    let received = Arc::clone(&calls);
+    let received = calls.clone();
     let mock = Router::new().route(
         "/api/chat",
         post(move |Json(body): Json<Value>| async move {
-            received.fetch_add(1, Ordering::Relaxed);
-            let message = &body["messages"][1];
-            assert_eq!(message["images"], json!(expected));
-            assert!(message["content"]
+            assert_eq!(body["messages"][1]["images"], json!(expected));
+            assert!(body["messages"][1]["content"]
                 .as_str()
                 .unwrap()
                 .contains("in any photo"));
-            let assessment = json!({
-                "scope_decision": "Facility Issue",
-                "scope_reason": "Photo 5 shows a damaged railing.",
-                "assessment": {
-                    "category": "Structural and Surface Damage",
-                    "summary": "The railing is damaged.",
-                    "observed_evidence": ["Photo 5 shows a visibly bent railing."],
-                    "risk_flags": {"structural_instability_indicator": true},
-                    "recommended_urgency": "High",
-                    "urgency_reason": "Visible railing damage.",
-                    "estimated_min_hours": 2,
-                    "estimated_max_hours": 4,
-                    "analysis_certainty": "Medium",
-                    "needs_review": true
+            let response = match received.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    assert_eq!(body["options"]["num_predict"], 256);
+                    assert_eq!(
+                        body["format"]["properties"]["visible_damage"]["type"],
+                        "boolean"
+                    );
+                    assert!(body["format"]["properties"].get("assessment").is_none());
+                    assert!(body["format"].get("anyOf").is_none());
+                    // Even an inconsistent facility-visible flag cannot discard a positive hazard.
+                    scope_fixture(false, true, true, true)
                 }
-            });
-            Json(json!({"message": {"content": assessment.to_string()}}))
+                1 => {
+                    assert_eq!(body["options"]["num_predict"], 768);
+                    assert_eq!(body["format"]["type"], "object");
+                    assert!(body["format"].get("anyOf").is_none());
+                    assert!(body["format"]["required"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("risk_flags")));
+                    assessment_fixture()
+                }
+                _ => panic!("unexpected additional inference"),
+            };
+            Json(json!({"message":{"content":response.to_string()}}))
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -195,21 +225,21 @@ async fn assessment_sends_all_photos_in_one_request() {
         .await
         .unwrap();
     server.abort();
-
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
     assert_eq!(result["scope_validation"]["decision"], "Facility Issue");
-    assert_eq!(
-        result["assessment"]["observed_evidence"][0],
-        "Photo 5 shows a visibly bent railing."
-    );
     assert_eq!(
         result["assessment"]["risk_flags"]["structural_instability_indicator"],
         true
     );
+    assert_eq!(
+        result["assessment"]["risk_flags"]["blocked_access_or_exit"],
+        true
+    );
+    assert_eq!(result["assessment"]["needs_review"], true);
 }
 
 #[tokio::test]
-async fn screening_corrects_inconsistent_scope_with_photos_and_disjoint_schema() {
+async fn screening_rechecks_invalid_shape_with_photos_then_requests_detail() {
     use axum::{routing::post, Json, Router};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -218,34 +248,15 @@ async fn screening_corrects_inconsistent_scope_with_photos_and_disjoint_schema()
     let mock = Router::new().route(
         "/api/chat",
         post(move |Json(body): Json<Value>| async move {
-            let branches = body["format"]["anyOf"].as_array().unwrap();
-            assert_eq!(branches.len(), 2);
-            assert_eq!(branches[0]["properties"]["scope_decision"]["enum"], json!(["Facility Issue"]));
-            assert_eq!(branches[0]["properties"]["assessment"]["$ref"], "#/$defs/ModelAssessment");
-            assert_eq!(branches[1]["properties"]["assessment"]["type"], "null");
-            assert!(branches[1]["properties"]["scope_decision"]["enum"].as_array().unwrap().iter().all(|scope| scope != "Facility Issue"));
-            for branch in branches {
-                assert!(branch["required"].as_array().unwrap().contains(&json!("assessment")));
-            }
             assert_eq!(body["messages"][1]["images"], json!(["fixture-photo"]));
             let response = match received.fetch_add(1, Ordering::SeqCst) {
-                0 => json!({"scope_decision":"Facility Issue","scope_reason":"A potential defect is visible.","assessment":null}),
+                0 => json!({"scope_decision":"Out of Scope","scope_reason":"Old response shape.","assessment":null}),
                 1 => {
-                    assert!(body["messages"][1]["content"].as_str().unwrap().contains("fresh decision"));
-                    json!({"scope_decision":"Facility Issue","scope_reason":"Visible damage.","assessment":{
-                        "category":"Structural and Surface Damage",
-                        "summary":"A visibly cracked wall needs inspection.",
-                        "observed_evidence":["A visible crack in the wall."],
-                        "recommended_urgency":"Medium",
-                        "urgency_reason":"Visible damage.",
-                        "estimated_min_hours":1,
-                        "estimated_max_hours":4,
-                        "analysis_certainty":"Medium",
-                        "needs_review":true,
-                        "risk_flags":{"structural_instability_indicator":true}
-                    }})
+                    assert!(body["messages"][1]["content"].as_str().unwrap().contains("re-examine"));
+                    scope_fixture(true, true, true, false)
                 }
-                _ => panic!("unexpected third call")
+                2 => assessment_fixture(),
+                _ => panic!("unexpected fourth call")
             };
             Json(json!({"message":{"content":response.to_string()}}))
         }),
@@ -265,12 +276,44 @@ async fn screening_corrects_inconsistent_scope_with_photos_and_disjoint_schema()
     .await
     .unwrap();
     server.abort();
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
     assert_eq!(result["scope_validation"]["decision"], "Facility Issue");
-    assert_eq!(
-        result["assessment"]["risk_flags"]["structural_instability_indicator"],
-        true
-    );
+}
+
+#[tokio::test]
+async fn negative_screening_does_not_generate_a_facility_assessment() {
+    use axum::{routing::post, Json, Router};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for (facility, usable, expected) in [
+        (true, true, "No Visible Maintenance Issue"),
+        (false, true, "Out of Scope"),
+        (false, false, "Insufficient Image"),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let received = calls.clone();
+        let mock = Router::new().route("/api/chat",post(move || async move {
+            received.fetch_add(1, Ordering::SeqCst);
+            Json(json!({"message":{"content":scope_fixture(facility,usable,false,false).to_string()}}))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async { axum::serve(listener, mock).await.unwrap() });
+        let ollama = Ollama::new(url, "test-qwen".to_owned(), 1, Duration::from_secs(2)).unwrap();
+        let result = inspection::infer(
+            &ollama,
+            &["fixture-photo".to_owned()],
+            &json!({}),
+            4096,
+            768,
+            "15m",
+        )
+        .await
+        .unwrap();
+        server.abort();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(result["scope_validation"]["decision"], expected);
+        assert!(result["assessment"].is_null());
+    }
 }
 
 async fn post_json(app: axum::Router, path: &str, body: Value, key: &str) -> (StatusCode, Value) {

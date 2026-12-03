@@ -1,4 +1,81 @@
 {
+  "additionalProperties": false,
+  "properties": {
+    "category": {
+      "$ref": "#/$defs/FacilityCategory"
+    },
+    "summary": {
+      "maxLength": 240,
+      "minLength": 5,
+      "type": "string"
+    },
+    "observed_evidence": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 4,
+      "minItems": 1,
+      "type": "array"
+    },
+    "possible_causes": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 2,
+      "type": "array"
+    },
+    "risk_flags": {
+      "$ref": "#/$defs/RiskFlags"
+    },
+    "recommended_urgency": {
+      "$ref": "#/$defs/Urgency"
+    },
+    "urgency_reason": {
+      "maxLength": 240,
+      "minLength": 3,
+      "type": "string"
+    },
+    "estimated_min_hours": {
+      "maximum": 720,
+      "minimum": 0.25,
+      "type": "number"
+    },
+    "estimated_max_hours": {
+      "maximum": 1440,
+      "minimum": 0.25,
+      "type": "number"
+    },
+    "analysis_certainty": {
+      "$ref": "#/$defs/AnalysisCertainty"
+    },
+    "needs_review": {
+      "type": "boolean"
+    },
+    "limitation": {
+      "anyOf": [
+        {
+          "maxLength": 240,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "category",
+    "summary",
+    "observed_evidence",
+    "recommended_urgency",
+    "urgency_reason",
+    "estimated_min_hours",
+    "estimated_max_hours",
+    "analysis_certainty",
+    "needs_review",
+    "risk_flags"
+  ],
+  "type": "object",
   "$defs": {
     "AnalysisCertainty": {
       "enum": [
@@ -20,84 +97,6 @@
         "Other or Uncertain"
       ],
       "type": "string"
-    },
-    "ModelAssessment": {
-      "additionalProperties": false,
-      "properties": {
-        "category": {
-          "$ref": "#/$defs/FacilityCategory"
-        },
-        "summary": {
-          "maxLength": 240,
-          "minLength": 5,
-          "type": "string"
-        },
-        "observed_evidence": {
-          "items": {
-            "type": "string"
-          },
-          "maxItems": 4,
-          "minItems": 1,
-          "type": "array"
-        },
-        "possible_causes": {
-          "items": {
-            "type": "string"
-          },
-          "maxItems": 2,
-          "type": "array"
-        },
-        "risk_flags": {
-          "$ref": "#/$defs/RiskFlags"
-        },
-        "recommended_urgency": {
-          "$ref": "#/$defs/Urgency"
-        },
-        "urgency_reason": {
-          "maxLength": 240,
-          "minLength": 3,
-          "type": "string"
-        },
-        "estimated_min_hours": {
-          "maximum": 720,
-          "minimum": 0.25,
-          "type": "number"
-        },
-        "estimated_max_hours": {
-          "maximum": 1440,
-          "minimum": 0.25,
-          "type": "number"
-        },
-        "analysis_certainty": {
-          "$ref": "#/$defs/AnalysisCertainty"
-        },
-        "needs_review": {
-          "type": "boolean"
-        },
-        "limitation": {
-          "anyOf": [
-            {
-              "maxLength": 240,
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      },
-      "required": [
-        "category",
-        "summary",
-        "observed_evidence",
-        "recommended_urgency",
-        "urgency_reason",
-        "estimated_min_hours",
-        "estimated_max_hours",
-        "analysis_certainty",
-        "needs_review"
-      ],
-      "type": "object"
     },
     "RiskFlags": {
       "additionalProperties": false,
@@ -135,73 +134,5 @@
       ],
       "type": "string"
     }
-  },
-  "anyOf": [
-    {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "scope_decision": {
-          "type": "string",
-          "enum": [
-            "Facility Issue"
-          ]
-        },
-        "scope_reason": {
-          "maxLength": 300,
-          "minLength": 5,
-          "type": "string"
-        },
-        "detected_subjects": {
-          "items": {
-            "type": "string"
-          },
-          "maxItems": 6,
-          "type": "array"
-        },
-        "assessment": {
-          "$ref": "#/$defs/ModelAssessment"
-        }
-      },
-      "required": [
-        "scope_decision",
-        "scope_reason",
-        "assessment"
-      ]
-    },
-    {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "scope_decision": {
-          "type": "string",
-          "enum": [
-            "No Visible Maintenance Issue",
-            "Out of Scope",
-            "Insufficient Image"
-          ]
-        },
-        "scope_reason": {
-          "maxLength": 300,
-          "minLength": 5,
-          "type": "string"
-        },
-        "detected_subjects": {
-          "items": {
-            "type": "string"
-          },
-          "maxItems": 6,
-          "type": "array"
-        },
-        "assessment": {
-          "type": "null"
-        }
-      },
-      "required": [
-        "scope_decision",
-        "scope_reason",
-        "assessment"
-      ]
-    }
-  ]
+  }
 }
