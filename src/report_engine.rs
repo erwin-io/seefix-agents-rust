@@ -36,18 +36,7 @@ impl EngineState {
             .iter()
             .map(|photo| photo.as_str().ok_or("Report image URL is invalid."))
             .collect::<std::result::Result<_, _>>()?;
-        let mut prepared = Vec::with_capacity(urls.len());
-        for pair in urls.chunks(2) {
-            let second = async {
-                match pair.get(1) {
-                    Some(url) => self.downloader.prepare(url).await.map(Some),
-                    None => Ok(None),
-                }
-            };
-            let (first, second) = tokio::try_join!(self.downloader.prepare(pair[0]), second)?;
-            prepared.push(first);
-            prepared.extend(second);
-        }
+        let prepared = self.downloader.prepare_many(&urls).await?;
         let started = Instant::now();
         let mut metadata = json!({});
         for (key, column) in [

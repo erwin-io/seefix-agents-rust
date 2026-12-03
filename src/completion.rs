@@ -34,6 +34,7 @@ pub struct Worker {
     pub stale_minutes: i32,
     pub context: u32,
     pub output_tokens: u32,
+    pub request_timeout: Duration,
     pub keep_alive: String,
     pub wake: Arc<Notify>,
 }
@@ -136,7 +137,7 @@ impl Worker {
                         Err(error) => {
                             let message: String =
                                 error.to_string().trim().chars().take(2000).collect();
-                            eprintln!("SEEFIX completion assessment {id} attempt {attempt} failed");
+                            eprintln!("SEEFIX completion assessment {id} attempt {attempt} failed: {message}");
                             if let Err(error) = store(&self.pool, id, attempt, Err(&message)).await
                             {
                                 let _ = database_error(error);
@@ -198,11 +199,18 @@ impl Worker {
             .as_array()
             .filter(|values| !values.is_empty())
             .ok_or("Completion image is missing.")?;
-        let mut images = vec![STANDARD.encode(self.downloader.prepare(original).await?.jpeg_bytes)];
+        let mut urls = vec![original];
         for image in after {
             let url = image.as_str().ok_or("Completion image URL is invalid.")?;
-            images.push(STANDARD.encode(self.downloader.prepare(url).await?.jpeg_bytes));
+            urls.push(url);
         }
+        let images: Vec<_> = self
+            .downloader
+            .prepare_many(&urls)
+            .await?
+            .into_iter()
+            .map(|photo| STANDARD.encode(photo.jpeg_bytes))
+            .collect();
         let started = Instant::now();
         let materials = |stage: &str| {
             row["Materials"]
@@ -231,9 +239,14 @@ impl Worker {
             "Compare the original report image with the completion image(s) using the rules above.\nDescribe only visible changes. Do not declare final completion, safety, or installation quality.\nUse the following recorded work-order facts only as supplemental context:\n{}",
             serde_json::to_string_pretty(&context)?
         );
+        eprintln!(
+            "SEEFIX completion assessment work_order_id={id} image_count={} timeout_s={}",
+            images.len(),
+            self.request_timeout.as_secs()
+        );
         let model = self
             .ollama
-            .corrective_chat(
+            .corrective_chat_with_timeout(
                 ChatRequest {
                     messages: json!([
                         {"role":"system","content":PROMPT},
@@ -244,6 +257,7 @@ impl Worker {
                     tokens: self.output_tokens,
                     keep_alive: &self.keep_alive,
                 },
+                self.request_timeout,
                 |raw| crate::model_json::parse::<Model>(raw).filter(Model::valid),
             )
             .await?

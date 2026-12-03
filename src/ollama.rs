@@ -107,11 +107,7 @@ impl Ollama {
         tokens: u32,
         keep_alive: &str,
     ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
-        let _slot = Slot {
-            permit: Some(self.slots.acquire().await?),
-            released: &self.slot_released,
-        };
-        self.send(
+        self.queued_chat(
             ChatRequest {
                 messages,
                 schema,
@@ -124,6 +120,18 @@ impl Ollama {
         .await
     }
 
+    async fn queued_chat(
+        &self,
+        request: ChatRequest<'_>,
+        timeout: Duration,
+    ) -> TransportResult<Value> {
+        let _slot = Slot {
+            permit: Some(self.slots.acquire().await?),
+            released: &self.slot_released,
+        };
+        self.send(request, timeout).await
+    }
+
     pub async fn corrective_chat<T>(
         &self,
         request: ChatRequest<'_>,
@@ -132,11 +140,32 @@ impl Ollama {
         self.structured_chat(request, validate, |_| None).await
     }
 
+    pub async fn corrective_chat_with_timeout<T>(
+        &self,
+        request: ChatRequest<'_>,
+        timeout: Duration,
+        validate: impl Fn(&str) -> Option<T>,
+    ) -> TransportResult<T> {
+        self.structured_chat_with_timeout(request, validate, |_| None, timeout)
+            .await
+    }
+
     pub async fn structured_chat<T>(
         &self,
         request: ChatRequest<'_>,
         validate: impl Fn(&str) -> Option<T>,
         semantic_recheck: impl Fn(&str) -> Option<Value>,
+    ) -> TransportResult<T> {
+        self.structured_chat_with_timeout(request, validate, semantic_recheck, self.timeout)
+            .await
+    }
+
+    async fn structured_chat_with_timeout<T>(
+        &self,
+        request: ChatRequest<'_>,
+        validate: impl Fn(&str) -> Option<T>,
+        semantic_recheck: impl Fn(&str) -> Option<Value>,
+        timeout: Duration,
     ) -> TransportResult<T> {
         const REPAIR: &str = "You repair one SEEFIX JSON response.\nPreserve the meaning of the previous response and do not invent new facts.\nReturn exactly one complete JSON object matching the supplied schema.\nJSON only; no Markdown or commentary.";
         let ChatRequest {
@@ -147,7 +176,16 @@ impl Ollama {
             keep_alive,
         } = request;
         let first = self
-            .chat(messages, schema.clone(), context, tokens, keep_alive)
+            .queued_chat(
+                ChatRequest {
+                    messages,
+                    schema: schema.clone(),
+                    context,
+                    tokens,
+                    keep_alive,
+                },
+                timeout,
+            )
             .await?;
         let raw = model_content(&first)?;
         if let Some(typed) = validate(raw) {
@@ -159,12 +197,15 @@ impl Ollama {
             {"role": "user", "content": format!("The following response did not match the schema. Repair its JSON shape without adding facts.\n{}", json!(previous))}
         ]);
         let second = self
-            .chat(
-                semantic_recheck(raw).unwrap_or(repair),
-                schema,
-                context,
-                tokens,
-                keep_alive,
+            .queued_chat(
+                ChatRequest {
+                    messages: semantic_recheck(raw).unwrap_or(repair),
+                    schema,
+                    context,
+                    tokens,
+                    keep_alive,
+                },
+                timeout,
             )
             .await?;
         validate(model_content(&second)?)
@@ -219,11 +260,16 @@ impl Ollama {
                 .timeout(timeout)
                 .json(&body)
                 .send()
-                .await?;
+                .await
+                .map_err(|error| transport_error(error, timeout))?;
             let status = reply.status();
             if !status.is_success() {
                 let mut reply = reply;
-                let snippet = reply.chunk().await?.unwrap_or_default();
+                let snippet = reply
+                    .chunk()
+                    .await
+                    .map_err(|error| transport_error(error, timeout))?
+                    .unwrap_or_default();
                 let detail = String::from_utf8_lossy(&snippet[..snippet.len().min(4000)]);
                 let overflow = detail.contains("exceed_context_size_error")
                     || detail.contains("exceeds the available context size");
@@ -240,7 +286,10 @@ impl Ollama {
                 }
                 return Err(format!("Ollama returned HTTP {status}").into());
             }
-            let response: Value = reply.json().await?;
+            let response: Value = reply
+                .json()
+                .await
+                .map_err(|error| transport_error(error, timeout))?;
             if !response.is_object() {
                 return Err("Ollama returned a non-object API response".into());
             }
@@ -268,6 +317,20 @@ impl Ollama {
             return Ok(response);
         }
         Err("Ollama exceeded the bounded context retry policy".into())
+    }
+}
+
+fn transport_error(error: reqwest::Error, timeout: Duration) -> Box<dyn Error + Send + Sync> {
+    if error.is_timeout() {
+        format!(
+            "Ollama request timed out after {} seconds.",
+            timeout.as_secs_f64()
+        )
+        .into()
+    } else if error.is_connect() {
+        "Unable to connect to Ollama.".into()
+    } else {
+        error.without_url().into()
     }
 }
 

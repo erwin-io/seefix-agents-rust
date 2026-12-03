@@ -372,6 +372,46 @@ async fn corrective_ollama_retry_sends_only_text_on_retry() {
 }
 
 #[tokio::test]
+async fn completion_can_use_a_longer_timeout_than_other_ollama_requests() {
+    use seefix_agents_rust::ollama::ChatRequest;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let mock = axum::Router::new().route(
+        "/api/chat",
+        axum::routing::post(|| async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            axum::Json(json!({"message":{"content":"{\"answer\":true}"}}))
+        }),
+    );
+    let server = tokio::spawn(async { axum::serve(listener, mock).await.unwrap() });
+    let ollama = Ollama::new(url, "test-qwen".to_owned(), 1, Duration::from_millis(30)).unwrap();
+    let request = || ChatRequest {
+        messages: json!([{"role":"user","content":"Compare photos","images":["before","after1","after2","after3"]}]),
+        schema: json!({"type":"object"}),
+        context: 4096,
+        tokens: 768,
+        keep_alive: "15m",
+    };
+    let validate = |raw: &str| serde_json::from_str::<Value>(raw).ok();
+    let error = ollama
+        .corrective_chat(request(), validate)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Ollama request timed out after 0.03 seconds."
+    );
+
+    let result = ollama
+        .corrective_chat_with_timeout(request(), Duration::from_secs(2), validate)
+        .await
+        .unwrap();
+    server.abort();
+    assert_eq!(result["answer"], true);
+}
+
+#[tokio::test]
 async fn report_write_routes_require_auth_and_enabled_workers() {
     let id = "00000000-0000-4000-8000-000000000001";
     for route in ["process", "maintenance-request/generate"] {

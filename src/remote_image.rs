@@ -81,6 +81,25 @@ impl ImageDownloader {
         Ok(image)
     }
 
+    pub async fn prepare_many(
+        &self,
+        urls: &[&str],
+    ) -> Result<Vec<PreparedImage>, Box<dyn Error + Send + Sync>> {
+        let mut prepared = Vec::with_capacity(urls.len());
+        for pair in urls.chunks(2) {
+            let second = async {
+                match pair.get(1) {
+                    Some(url) => self.prepare(url).await.map(Some),
+                    None => Ok(None),
+                }
+            };
+            let (first, second) = tokio::try_join!(self.prepare(pair[0]), second)?;
+            prepared.push(first);
+            prepared.extend(second);
+        }
+        Ok(prepared)
+    }
+
     async fn download(&self, raw_url: &str) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
         let mut url = Url::parse(raw_url.trim()).map_err(|_| "Report image URL is invalid.")?;
         for redirects in 0..=self.max_redirects {

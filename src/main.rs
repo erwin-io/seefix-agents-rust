@@ -94,11 +94,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .acquire_timeout(Duration::from_secs(connection_timeout.max(1)))
         .connect_lazy_with(db_options);
 
+    let request_timeout: u64 = setting("SEEFIX_REQUEST_TIMEOUT_SECONDS", "180").parse()?;
     let ollama = Ollama::new(
         setting("SEEFIX_OLLAMA_BASE_URL", "http://127.0.0.1:11434"),
         setting("SEEFIX_OLLAMA_MODEL", "qwen3-vl:2b-instruct-q4_K_M"),
         setting("SEEFIX_INFERENCE_SLOTS", "1").parse()?,
-        Duration::from_secs(setting("SEEFIX_REQUEST_TIMEOUT_SECONDS", "180").parse()?),
+        Duration::from_secs(request_timeout),
     )?
     .with_max_interactive_waiters(setting("SEEFIX_ASSISTANT_MAX_WAITING", "4").parse()?);
     let assistant = AssistantSettings {
@@ -157,6 +158,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .max(1),
             context: assistant.model_context,
             output_tokens: model_output_tokens,
+            request_timeout: Duration::from_secs(
+                setting(
+                    "SEEFIX_COMPLETION_REQUEST_TIMEOUT_SECONDS",
+                    &request_timeout.max(360).to_string(),
+                )
+                .parse::<u64>()?
+                .max(1),
+            ),
             keep_alive: assistant.keep_alive.clone(),
             wake: wake.clone(),
         };
