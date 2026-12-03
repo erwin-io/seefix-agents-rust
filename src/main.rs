@@ -157,7 +157,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .parse::<i32>()?
                 .max(1),
             context: assistant.model_context,
-            output_tokens: model_output_tokens,
+            output_tokens: setting(
+                "SEEFIX_COMPLETION_MAX_OUTPUT_TOKENS",
+                &model_output_tokens.min(384).to_string(),
+            )
+            .parse::<u32>()?
+            .max(256),
+            multi_photo_max_dimension: setting("SEEFIX_COMPLETION_MAX_IMAGE_DIMENSION", "384")
+                .parse::<u32>()?
+                .max(1),
             request_timeout: Duration::from_secs(
                 setting(
                     "SEEFIX_COMPLETION_REQUEST_TIMEOUT_SECONDS",

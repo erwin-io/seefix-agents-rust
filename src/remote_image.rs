@@ -5,6 +5,7 @@ use reqwest::{
 };
 use std::{error::Error, time::Duration};
 
+#[derive(Clone)]
 pub struct ImageDownloader {
     client: Client,
     hosts: Vec<String>,
@@ -38,6 +39,13 @@ impl ImageDownloader {
                 .filter(|host| !host.is_empty())
                 .collect(),
         })
+    }
+
+    pub fn limited_to(&self, dimension: u32) -> Self {
+        Self {
+            max_dimension: self.max_dimension.min(dimension.max(1)),
+            ..self.clone()
+        }
     }
 
     fn validate(&self, url: &Url) -> Result<(), &'static str> {
@@ -169,6 +177,16 @@ impl ImageDownloader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_image_limit_does_not_change_shared_downloader() {
+        let downloader =
+            ImageDownloader::new("res.cloudinary.com", 3, 1024, 512, Duration::from_secs(1))
+                .unwrap();
+        assert_eq!(downloader.limited_to(384).max_dimension, 384);
+        assert_eq!(downloader.limited_to(1024).max_dimension, 512);
+        assert_eq!(downloader.max_dimension, 512);
+    }
 
     #[test]
     fn enforces_https_credentials_and_host_boundaries() {

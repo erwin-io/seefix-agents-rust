@@ -1,6 +1,7 @@
 use crate::{
     completion_policy::Model,
     http::{database_error, missing_record, path_id, App, EndpointError},
+    image_processing::PreparedImage,
     ollama::{ChatRequest, Ollama},
     procurement::conflict,
     remote_image::ImageDownloader,
@@ -14,6 +15,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use sqlx::{PgPool, Row};
 use std::{
+    collections::HashSet,
     error::Error,
     sync::Arc,
     time::{Duration, Instant},
@@ -22,7 +24,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 const PROMPT: &str = include_str!("../sql/completion_prompt.txt");
-const PROMPT_VERSION: &str = "facility-completion-v3-maintenance-supervisor-review";
+const PROMPT_VERSION: &str = "facility-completion-v4-compact-visual-assessment";
 type AssessmentError = Box<dyn Error + Send + Sync>;
 
 pub struct Worker {
@@ -34,6 +36,7 @@ pub struct Worker {
     pub stale_minutes: i32,
     pub context: u32,
     pub output_tokens: u32,
+    pub multi_photo_max_dimension: u32,
     pub request_timeout: Duration,
     pub keep_alive: String,
     pub wake: Arc<Notify>,
@@ -204,13 +207,15 @@ impl Worker {
             let url = image.as_str().ok_or("Completion image URL is invalid.")?;
             urls.push(url);
         }
-        let images: Vec<_> = self
-            .downloader
-            .prepare_many(&urls)
-            .await?
-            .into_iter()
-            .map(|photo| STANDARD.encode(photo.jpeg_bytes))
-            .collect();
+        let prepared = if urls.len() > 2 {
+            self.downloader
+                .limited_to(self.multi_photo_max_dimension)
+                .prepare_many(&urls)
+                .await?
+        } else {
+            self.downloader.prepare_many(&urls).await?
+        };
+        let images = encode_evidence(&prepared);
         let started = Instant::now();
         let materials = |stage: &str| {
             row["Materials"]
@@ -237,11 +242,14 @@ impl Worker {
         });
         let prompt = format!(
             "Compare the original report image with the completion image(s) using the rules above.\nDescribe only visible changes. Do not declare final completion, safety, or installation quality.\nUse the following recorded work-order facts only as supplemental context:\n{}",
-            serde_json::to_string_pretty(&context)?
+            serde_json::to_string(&context)?
         );
         eprintln!(
-            "SEEFIX completion assessment work_order_id={id} image_count={} timeout_s={}",
+            "SEEFIX completion assessment work_order_id={id} image_count={} submitted_image_count={} image_max_dimension={} output_tokens={} timeout_s={}",
             images.len(),
+            prepared.len(),
+            prepared.iter().map(|photo| photo.processed_width.max(photo.processed_height)).max().unwrap_or_default(),
+            self.output_tokens,
             self.request_timeout.as_secs()
         );
         let model = self
@@ -284,6 +292,18 @@ impl Worker {
     }
 }
 
+fn encode_evidence(prepared: &[PreparedImage]) -> Vec<String> {
+    let mut completion_images = HashSet::new();
+    prepared
+        .iter()
+        .enumerate()
+        .filter(|(index, photo)| {
+            *index == 0 || completion_images.insert(photo.jpeg_bytes.as_slice())
+        })
+        .map(|(_, photo)| STANDARD.encode(&photo.jpeg_bytes))
+        .collect()
+}
+
 fn schema() -> Value {
     json!({
         "type":"object", "additionalProperties":false,
@@ -292,11 +312,56 @@ fn schema() -> Value {
         "properties": {
             "visible_issue_improved":{"type":"boolean"}, "visible_issue_still_present":{"type":"boolean"},
             "insufficient_completion_image":{"type":"boolean"}, "additional_visible_concern":{"type":"boolean"},
-            "needs_maintenance_supervisor_review":{"type":"boolean"}, "summary":{"type":"string","minLength":5,"maxLength":500},
-            "observed_changes":{"type":"array","items":{"type":"string"},"maxItems":8},
-            "limitations":{"type":"array","items":{"type":"string"},"maxItems":8}
+            "needs_maintenance_supervisor_review":{"type":"boolean"}, "summary":{"type":"string","minLength":5,"maxLength":240},
+            "observed_changes":{"type":"array","items":{"type":"string","maxLength":90},"maxItems":4},
+            "limitations":{"type":"array","items":{"type":"string","maxLength":100},"maxItems":2}
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn photo(bytes: &[u8]) -> PreparedImage {
+        PreparedImage {
+            jpeg_bytes: bytes.to_vec(),
+            original_width: 512,
+            original_height: 512,
+            processed_width: 384,
+            processed_height: 384,
+        }
+    }
+
+    #[test]
+    fn completion_deduplicates_after_photos_without_losing_before_after_roles() {
+        let photos = [
+            photo(b"same"),
+            photo(b"same"),
+            photo(b"same"),
+            photo(b"different"),
+        ];
+        assert_eq!(
+            encode_evidence(&photos),
+            vec![
+                STANDARD.encode(b"same"),
+                STANDARD.encode(b"same"),
+                STANDARD.encode(b"different")
+            ]
+        );
+    }
+
+    #[test]
+    fn distinct_evidence_stays_in_submission_order() {
+        let photos = [photo(b"original"), photo(b"first"), photo(b"second")];
+        assert_eq!(
+            encode_evidence(&photos),
+            photos
+                .iter()
+                .map(|photo| STANDARD.encode(&photo.jpeg_bytes))
+                .collect::<Vec<_>>()
+        );
+    }
 }
 
 pub async fn store(
