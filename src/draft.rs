@@ -326,6 +326,9 @@ fn grounded_draft(
     let primary = facts.first().map(String::as_str);
     let mut safety = vec!["Maintenance Office must confirm the defect and establish appropriate safety controls before corrective work."];
     let flags = &a["risk_flags"];
+    if a["field_safety_review_required"] == true {
+        safety.push("Prompt qualified field safety review; restrict use of potentially affected supports as appropriate until verified. The maintenance urgency is not a safety clearance.");
+    }
     if flags["immediate_danger"] == true {
         safety.push("Restrict access to the affected area promptly and arrange qualified inspection; follow campus emergency procedures if necessary.");
     }

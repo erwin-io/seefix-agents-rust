@@ -89,10 +89,10 @@ impl EngineState {
             eprintln!("SEEFIX report contact_sheet report_id={report} distinct_photos={} visual_images=1 width={width} height={height}", images.len());
         }
         eprintln!(
-            "SEEFIX report assessment report_id={report} image_count={} submitted_image_count={} image_max_dimension={} output_tokens={} bundle_ms={bundle_ms} preparation_ms={preparation_ms}",
+            "SEEFIX report assessment report_id={report} image_count={} submitted_image_count={} image_max_dimension={} output_tokens={} assessment_mode={} bundle_ms={bundle_ms} preparation_ms={preparation_ms}",
             images.len(), photos.len(),
             prepared.iter().map(|photo| photo.processed_width.max(photo.processed_height)).max().unwrap_or_default(),
-            self.tokens
+            self.tokens, if self.single_pass_enabled {inspection::SINGLE_PASS_VERSION} else {inspection::VERSION}
         );
         let infer = inspection::infer_with_overview(
             &self.ollama,
@@ -170,8 +170,8 @@ impl EngineState {
             }
         }
         eprintln!(
-            "SEEFIX report assessment ready report_id={report} inference_and_queue_ms={} total_ms={}",
-            result["processing_time_ms"], total_started.elapsed().as_millis()
+            "SEEFIX report assessment ready report_id={report} inference_and_queue_ms={} total_ms={} urgency={} priority={} recurrence={} field_safety_review={}",
+            result["processing_time_ms"],total_started.elapsed().as_millis(),result["policy"]["effective_urgency"],result["priority"]["total"],knowledge["recurrence_count"],result["assessment"]["field_safety_review_required"]
         );
         Ok((result, knowledge))
     }
@@ -187,23 +187,19 @@ impl EngineState {
             .ok_or("Category ID missing.")?
             .parse()?;
         let mut settings = self.thresholds;
-        for (index, key) in [
+        let keys = [
             "AgentRecurrenceThreshold",
             "AgentVerificationThreshold",
             "AgentRecurrenceLookbackDays",
             "AgentDuplicateLookbackDays",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if let Ok(Some(Some(value))) = sqlx::query_scalar::<_, Option<i32>>(
-                r#"SELECT ("Value" #>> '{}')::integer FROM "dbo"."SystemSettings" WHERE "Key"=$1"#,
-            )
-            .bind(key)
-            .fetch_optional(&self.db)
-            .await
-            {
-                settings[index] = value.max(1);
+        ];
+        // Fetch all four settings in one round trip to the remote database.
+        if let Ok(values) = sqlx::query_scalar::<_,Value>(
+            r#"SELECT COALESCE(jsonb_object_agg("Key","Value"),'{}'::jsonb) FROM "dbo"."SystemSettings" WHERE "Key"=ANY($1::text[])"#
+        ).bind(&keys[..]).fetch_one(&self.db).await {
+            for (i,key) in keys.iter().enumerate() {
+                let value=values[*key].as_i64().or_else(||values[*key].as_str().and_then(|s|s.parse::<i64>().ok()));
+                if let Some(value)=value.and_then(|v|i32::try_from(v).ok()) {settings[i]=value.max(1);}
             }
         }
         let mut recurrence = 0;
@@ -217,16 +213,20 @@ impl EngineState {
             .with_timezone(&chrono::Utc);
             let room = bundle["RoomOrArea"].as_str();
             let floor = bundle["Floor"].as_str();
-            recurrence = sqlx::query_scalar(include_str!("../sql/report_recurrence.sql"))
-                .bind(id)
-                .bind(category)
-                .bind(created)
-                .bind(settings[2])
-                .bind(building)
-                .bind(room)
-                .bind(floor)
-                .fetch_one(&self.db)
-                .await?;
+            // Missing room/area cannot establish recurrence. Skip even the DB
+            // query, while still finding building-level duplicate candidates.
+            if room.is_some_and(|text| !text.trim().is_empty()) {
+                recurrence = sqlx::query_scalar(include_str!("../sql/report_recurrence.sql"))
+                    .bind(id)
+                    .bind(category)
+                    .bind(created)
+                    .bind(settings[2])
+                    .bind(building)
+                    .bind(room)
+                    .bind(floor)
+                    .fetch_one(&self.db)
+                    .await?;
+            }
             let since = created
                 .checked_sub_signed(chrono::TimeDelta::days(settings[3].into()))
                 .ok_or("Duplicate lookback exceeds the supported date range.")?;
@@ -303,6 +303,7 @@ impl EngineState {
         knowledge: &Value,
         reassessment: Option<Uuid>,
     ) -> Result<bool> {
+        let persistence_started = Instant::now();
         let mut tx = self.db.begin().await?;
         let recurrence = count(&knowledge["recurrence_count"]) as i32;
         let recurring = knowledge["is_recurring"] == true;
@@ -352,16 +353,17 @@ impl EngineState {
                ON CONFLICT ("ReportId","AgentAttemptCount") DO NOTHING"#,
         ).bind(id).bind(saved_attempt).bind(result).execute(&mut *tx).await?;
         if reassessment.is_none() {
-            for candidate in knowledge["duplicates"].as_array().into_iter().flatten() {
-                sqlx::query(
-                    r#"INSERT INTO "dbo"."ReportDuplicateCandidates"
-                      ("SourceReportId","CandidateReportId","MatchMethod","MatchScore","MatchReason")
-                      VALUES ($1,$2::uuid,'LOCATION_CATEGORY',$3::float8,$4)
-                      ON CONFLICT ("SourceReportId","CandidateReportId") DO UPDATE SET
-                      "MatchScore"=EXCLUDED."MatchScore","MatchReason"=EXCLUDED."MatchReason"
-                      WHERE "dbo"."ReportDuplicateCandidates"."Status"='PENDING'"#,
-                ).bind(id).bind(candidate["Id"].as_str().ok_or("Duplicate candidate ID missing.")?.parse::<Uuid>()?)
-                    .bind(candidate["MatchScore"].as_f64()).bind(candidate["MatchReason"].as_str()).execute(&mut *tx).await?;
+            if let Some(candidates) = knowledge["duplicates"].as_array().filter(|v| !v.is_empty()) {
+                // Preserve the same match data, conflict rules and transaction
+                // fencing while avoiding one WAN round trip per candidate.
+                sqlx::query(r#"INSERT INTO "dbo"."ReportDuplicateCandidates"
+                   ("SourceReportId","CandidateReportId","MatchMethod","MatchScore","MatchReason")
+                   SELECT $1, x."Id",'LOCATION_CATEGORY',x."MatchScore",x."MatchReason"
+                   FROM jsonb_to_recordset($2::jsonb) AS x("Id" uuid,"MatchScore" float8,"MatchReason" text)
+                   ON CONFLICT ("SourceReportId","CandidateReportId") DO UPDATE SET
+                     "MatchScore"=EXCLUDED."MatchScore","MatchReason"=EXCLUDED."MatchReason"
+                   WHERE "dbo"."ReportDuplicateCandidates"."Status"='PENDING'"#)
+                    .bind(id).bind(json!(candidates)).execute(&mut *tx).await?;
             }
             let number: String = row.try_get("ReportNo")?;
             let user: Uuid = row.try_get("ReporterId")?;
@@ -386,6 +388,10 @@ impl EngineState {
                 .execute(&mut *tx).await?;
         }
         tx.commit().await?;
+        eprintln!(
+            "SEEFIX report persisted report_id={id} persistence_ms={}",
+            persistence_started.elapsed().as_millis()
+        );
         Ok(true)
     }
 
@@ -455,11 +461,35 @@ fn contact_sheet(
         4 => 2,
         _ => 3,
     };
-    let rows = count.div_ceil(cols);
     let tile = tile_dimension.clamp(192, 384);
     let header = 20;
-    let width = cols * tile;
-    let height = rows * (tile + header);
+    let available = tile - 4;
+    let fitted: Vec<RgbImage> = photos
+        .iter()
+        .map(|photo| -> Result<RgbImage> {
+            let decoded =
+                image::load_from_memory_with_format(&photo.jpeg_bytes, image::ImageFormat::Jpeg)?
+                    .into_rgb8();
+            Ok(if decoded.width().max(decoded.height()) > available {
+                image::DynamicImage::ImageRgb8(decoded)
+                    .resize(available, available, FilterType::Triangle)
+                    .into_rgb8()
+            } else {
+                decoded
+            })
+        })
+        .collect::<Result<_>>()?;
+    let rows: Vec<_> = fitted
+        .chunks(cols as usize)
+        .map(|row| {
+            (
+                row.iter().map(|p| p.width() + 4).sum::<u32>(),
+                row.iter().map(|p| p.height() + 4).max().unwrap_or(4) + header,
+            )
+        })
+        .collect();
+    let width = rows.iter().map(|row| row.0).max().unwrap_or(0);
+    let height = rows.iter().map(|row| row.1).sum();
     let mut sheet = RgbImage::from_pixel(width, height, Rgb([230, 230, 230]));
     // Three-by-five digit glyphs, scaled for legibility, drawn outside photo content.
     const DIGITS: [[u8; 5]; 10] = [
@@ -474,43 +504,40 @@ fn contact_sheet(
         [7, 5, 7, 5, 7],
         [7, 5, 7, 1, 7],
     ];
-    for (index, photo) in photos.iter().enumerate() {
-        let x = index as u32 % cols * tile;
-        let y = index as u32 / cols * (tile + header);
+    for (index, photo) in fitted.iter().enumerate() {
+        let row = index / cols as usize;
+        let row_start = row * cols as usize;
+        let x = fitted[row_start..index]
+            .iter()
+            .map(|p| p.width() + 4)
+            .sum::<u32>();
+        let y = rows[..row].iter().map(|r| r.1).sum::<u32>();
+        let panel_width = photo.width() + 4;
+        let panel_height = rows[row].1 - header;
         for dy in 0..header {
-            for dx in 0..tile {
+            for dx in 0..panel_width {
                 sheet.put_pixel(x + dx, y + dy, Rgb([30, 30, 30]));
             }
         }
-        for (row, bits) in DIGITS[index + 1].iter().enumerate() {
+        for (glyph_row, bits) in DIGITS[index + 1].iter().enumerate() {
             for col in 0..3 {
                 if bits & (1 << (2 - col)) != 0 {
                     for dy in 0..3 {
                         for dx in 0..3 {
-                            sheet.put_pixel(
-                                x + 7 + col * 3 + dx,
-                                y + 2 + row as u32 * 3 + dy,
-                                Rgb([255, 255, 255]),
-                            );
+                            if 7 + col * 3 + dx < panel_width {
+                                sheet.put_pixel(
+                                    x + 7 + col * 3 + dx,
+                                    y + 2 + glyph_row as u32 * 3 + dy,
+                                    Rgb([255, 255, 255]),
+                                );
+                            }
                         }
                     }
                 }
             }
         }
-        let decoded =
-            image::load_from_memory_with_format(&photo.jpeg_bytes, image::ImageFormat::Jpeg)?
-                .into_rgb8();
-        let available = tile - 4;
-        let fitted = if decoded.width().max(decoded.height()) > available {
-            image::DynamicImage::ImageRgb8(decoded)
-                .resize(available, available, FilterType::Triangle)
-                .into_rgb8()
-        } else {
-            decoded
-        };
-        let left = x + (tile - fitted.width()) / 2;
-        let top = y + header + (tile - fitted.height()) / 2;
-        imageops::replace(&mut sheet, &fitted, i64::from(left), i64::from(top));
+        let top = y + header + (panel_height - photo.height()) / 2;
+        imageops::replace(&mut sheet, photo, i64::from(x + 2), i64::from(top));
     }
     let mut bytes = Vec::new();
     JpegEncoder::new_with_quality(&mut bytes, 85).encode_image(&sheet)?;
@@ -545,12 +572,12 @@ mod tests {
             photo([10, 10, 220], 384, 384),
         ];
         let (encoded, width, height) = contact_sheet(&prepared, 256).unwrap().unwrap();
-        assert_eq!((width, height), (768, 276));
+        assert_eq!((width, height), (642, 276));
         let sheet = image::load_from_memory(&STANDARD.decode(encoded).unwrap())
             .unwrap()
             .to_rgb8();
         assert_eq!(sheet.dimensions(), (width, height));
-        for (index, x) in [128, 384, 640].into_iter().enumerate() {
+        for (index, x) in [128, 321, 514].into_iter().enumerate() {
             let center = sheet.get_pixel(x, 148);
             for channel in 0..3 {
                 assert!(if channel == index {
@@ -562,8 +589,35 @@ mod tests {
         }
         // Portrait and landscape retain their full aspect ratio with padding.
         assert!(sheet.get_pixel(128, 25)[0] > 190);
-        assert!(sheet.get_pixel(258, 148)[0] > 190);
+        assert!(sheet.get_pixel(256, 148)[0] > 190);
         assert!(contact_sheet(&prepared[..1], 256).unwrap().is_none());
+    }
+
+    #[test]
+    fn portrait_contact_sheet_removes_padding_without_downscaling_panels() {
+        use image::{codecs::jpeg::JpegEncoder, Rgb, RgbImage};
+        let photos: Vec<_> = (0..3)
+            .map(|index| {
+                let mut jpeg_bytes = Vec::new();
+                JpegEncoder::new_with_quality(&mut jpeg_bytes, 90)
+                    .encode_image(&RgbImage::from_pixel(
+                        288,
+                        384,
+                        Rgb([index * 70 + 10, 20, 30]),
+                    ))
+                    .unwrap();
+                PreparedImage {
+                    jpeg_bytes,
+                    original_width: 288,
+                    original_height: 384,
+                    processed_width: 288,
+                    processed_height: 384,
+                }
+            })
+            .collect();
+        let (_, w, h) = contact_sheet(&photos, 256).unwrap().unwrap();
+        assert_eq!((w, h), (579, 276));
+        assert!(w * h < 768 * 276);
     }
 
     #[test]

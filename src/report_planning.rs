@@ -34,7 +34,8 @@ fn range(value: &Value, min_key: &str, max_key: &str, limit: f64) -> Option<(f64
 
 pub(crate) fn plan(a: &Value, knowledge: &Value) -> Planning {
     let flags = &a["risk_flags"];
-    let inspection_required = !matches!(a["recommended_urgency"].as_str(), Some("Low" | "Medium"))
+    let inspection_required = a["field_safety_review_required"] == true
+        || !matches!(a["recommended_urgency"].as_str(), Some("Low" | "Medium"))
         || !matches!(a["analysis_certainty"].as_str(), Some("Medium" | "High"))
         || a["category"] == "Other or Uncertain"
         || [

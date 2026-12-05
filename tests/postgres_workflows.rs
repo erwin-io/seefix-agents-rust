@@ -307,5 +307,17 @@ async fn recurrence_counts_only_resolved_prior_incidents_not_active_duplicates()
         .await
         .unwrap();
     assert_eq!(count, 1);
+    let building_only: i32 = sqlx::query_scalar(&query)
+        .bind(uuid::Uuid::nil())
+        .bind("Structural and Surface Damage")
+        .bind(created)
+        .bind(365_i32)
+        .bind("Campus")
+        .bind(None::<String>)
+        .bind(None::<String>)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(building_only, 0);
     tx.rollback().await.unwrap();
 }

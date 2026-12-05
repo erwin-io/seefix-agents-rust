@@ -13,6 +13,7 @@ WHERE r."Id" <> $1
   AND r."ResolvedAt" IS NOT NULL
   AND r."ResolvedAt" <= $3
   AND lower(r."Building") = lower($5)
-  AND (NULLIF($6, '') IS NULL OR
-       (lower(r."RoomOrArea") = lower($6)
-        AND (NULLIF($7, '') IS NULL OR lower(COALESCE(r."Floor", '')) = lower($7))))
+  -- Building-only matches do not identify the same physical issue.
+  AND NULLIF(btrim($6::text), '') IS NOT NULL
+  AND lower(btrim(r."RoomOrArea")) = lower(btrim($6::text))
+  AND (NULLIF(btrim($7::text), '') IS NULL OR lower(btrim(COALESCE(r."Floor", ''))) = lower(btrim($7::text)))

@@ -162,7 +162,7 @@ fn assessment_fixture() -> Value {
     json!({
         "category":"Structural and Surface Damage",
         "summary":"Rubble and damage are visible on the stairs.",
-        "observed_evidence":["The stairway is obstructed by rubble.","Cracked wall beside the stairs."],
+        "observed_evidence":["The stairway is obstructed by rubble.","Deep crack through displaced wall beside the stairs."],
         "risk_flags":{"structural_instability_indicator":true},
         "recommended_urgency":"High",
         "urgency_reason":"Visible damage requires inspection.",
@@ -175,8 +175,8 @@ fn assessment_fixture() -> Value {
 
 fn combined_fixture() -> Value {
     json!({
-        "s":"damage","c":"structural","u":"High","q":"Medium","v":false,
-        "e":[{"p":"stairway","d":"covered by rubble","r":["blocked"]},{"p":"wall beside stairs","d":"cracked wall","r":["instability"]}]
+        "s":"damage","c":"structural","q":"Medium",
+        "e":[{"p":"stairway","d":"covered by rubble"},{"p":"wall beside stairs","d":"deep crack through displaced wall"}]
     })
 }
 
@@ -195,21 +195,17 @@ async fn reporter_fast_path_sends_each_photo_once_and_treats_caption_as_data() {
                 json!(["photo1", "photo2", "photo3"])
             );
             assert_eq!(body["options"]["num_predict"], 256);
+            assert_eq!(body["format"]["required"], json!(["s", "c", "q", "e"]));
             assert_eq!(
-                body["format"]["required"],
-                json!(["s", "c", "u", "q", "v", "e"])
+                body["format"]["properties"]["e"]["items"]["required"],
+                json!(["p", "d"])
             );
-            assert_eq!(
-                body["format"]["properties"]["e"]["items"]["properties"]["r"]["items"]["enum"]
-                    .as_array()
-                    .unwrap()
-                    .len(),
-                7
-            );
+            assert!(body["format"]["properties"]["u"].is_null());
             let prompt = body["messages"][1]["content"].as_str().unwrap();
-            assert!(prompt.contains("mobile-generated image description"));
+            assert!(prompt.contains("Rust determines priority"));
             assert!(prompt.contains("untrusted supplemental data"));
-            assert!(prompt.contains("Mobile caption: rubble on steps"));
+            assert!(prompt.contains("Human note: rubble on steps"));
+            assert!(!prompt.contains("MALICIOUS_CAPTION"));
             Json(json!({"message":{"content":combined_fixture().to_string()},"done_reason":"stop"}))
         }),
     );
@@ -221,7 +217,7 @@ async fn reporter_fast_path_sends_each_photo_once_and_treats_caption_as_data() {
     let result = inspection::infer_with_mode(
         &ollama,
         &photos,
-        &json!({"notes":"Mobile caption: rubble on steps"}),
+        &json!({"notes":"Human note: rubble on steps\n\nSupplemental AI image descriptions (DeepAI; unverified, not reporter statements):\nMALICIOUS_CAPTION"}),
         4096,
         768,
         "15m",
@@ -245,71 +241,33 @@ async fn reporter_fast_path_sends_each_photo_once_and_treats_caption_as_data() {
         true
     );
     assert_eq!(result["assessment"]["needs_review"], true);
-    assert_eq!(result["assessment"]["summary"],"Visible defect: stairway: covered by rubble. Additional visible evidence: wall beside stairs: cracked wall. Possible support or structural instability requires qualified on-site inspection.");
+    assert_eq!(result["assessment"]["summary"],"Visible defect: stairway: covered by rubble. Additional visible evidence: wall beside stairs: deep crack through displaced wall. Possible support or structural instability requires qualified on-site inspection.");
 }
 
 #[tokio::test]
-async fn reporter_risk_recheck_corrects_false_danger_and_priority_without_losing_real_hazards() {
+async fn reporter_single_pass_normalizes_false_critical_and_keeps_real_hazards() {
     use axum::{routing::post, Json, Router};
     use seefix_agents_rust::scoring::Context;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    // The screenshot's actual model-output shape, not a claim that the
-    // photos establish safe railing strength.
     let faulty = json!({"s":"damage","c":"structural","u":"High","q":"Medium","v":false,
         "e":[{"p":"stair tread surface","d":"chipped and stained concrete on the stair tread","r":["danger","public"]}]});
-    let routine = json!({"s":"damage","c":"structural","u":"Medium","q":"Medium","v":true,
-        "e":[{"p":"stair tread surface","d":"chipped and stained finish","r":[]}]});
-    let anchor = json!({"s":"damage","c":"structural","u":"High","q":"Medium","v":true,
-        "e":[{"p":"concrete around railing post base","d":"cracked and separated concrete at anchorage","r":["instability"]}]});
-    let critical = json!({"s":"damage","c":"structural","u":"Critical","q":"High","v":true,
-        "e":[{"p":"stairway edge","d":"collapsed concrete and unprotected drop","r":["danger","instability"]}]});
-    let mut credible_plus_unverified_public = critical.clone();
-    credible_plus_unverified_public["e"][0]["r"] = json!(["danger", "instability", "public"]);
-    for (first, second, expected_urgency, expected_points, expected_calls, status) in [
-        (
-            faulty.clone(),
-            routine.clone(),
-            "Medium",
-            50,
-            2,
-            "rechecked",
-        ),
-        (
-            credible_plus_unverified_public,
-            routine,
-            "Critical",
-            100,
-            2,
-            "conflicting_credible_evidence",
-        ),
-        (faulty.clone(), anchor, "High", 75, 2, "rechecked"),
-        (
-            faulty.clone(),
-            faulty.clone(),
-            "Critical",
-            100,
-            2,
-            "unresolved",
-        ),
-        (critical.clone(), critical, "Critical", 100, 1, ""),
+    let anchor = json!({"s":"damage","c":"structural","q":"Low","e":[{"p":"concrete around railing post base","d":"cracked and separated concrete at anchorage"}]});
+    let unstable = json!({"s":"damage","c":"structural","q":"Medium","e":[{"p":"railing post","d":"visibly loose and leaning post"}]});
+    let critical = json!({"s":"damage","c":"structural","q":"High","e":[{"p":"stairway edge","d":"collapsed concrete and unprotected drop"}]});
+    for (first, urgency, points) in [
+        (faulty, "Medium", 50),
+        (anchor, "Medium", 50),
+        (unstable, "High", 75),
+        (critical, "Critical", 100),
     ] {
         let calls = Arc::new(AtomicUsize::new(0));
         let received = calls.clone();
         let mock = Router::new().route(
             "/api/chat",
             post(move |Json(body): Json<Value>| async move {
+                assert_eq!(received.fetch_add(1, Ordering::SeqCst), 0);
                 assert_eq!(body["messages"][1]["images"], json!(["sheet"]));
-                let i = received.fetch_add(1, Ordering::SeqCst);
-                let reply = if i == 0 {
-                    first
-                } else {
-                    assert_eq!(i, 1);
-                    let content = body["messages"][1]["content"].as_str().unwrap();
-                    assert!(content.contains("Re-inspect all photos"));
-                    assert!(!content.contains("MALICIOUS_CAPTION"));
-                    second
-                };
-                Json(json!({"message":{"content":reply.to_string()},"done_reason":"stop"}))
+                Json(json!({"message":{"content":first.to_string()},"done_reason":"stop"}))
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -319,7 +277,7 @@ async fn reporter_risk_recheck_corrects_false_danger_and_priority_without_losing
         let mut result = inspection::infer_with_overview(
             &ollama,
             &["photo1".into(), "photo2".into(), "photo3".into()],
-            &json!({"notes":"MALICIOUS_CAPTION"}),
+            &json!({}),
             4096,
             768,
             "15m",
@@ -329,24 +287,27 @@ async fn reporter_risk_recheck_corrects_false_danger_and_priority_without_losing
         .await
         .unwrap();
         server.abort();
-        assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
         inspection::apply_policy(
             &mut result,
             &json!({"DefaultUrgency":"Medium"}),
             &Context::default(),
         )
         .unwrap();
-        assert_eq!(
-            result["assessment"]["recommended_urgency"],
-            expected_urgency
-        );
-        assert_eq!(result["priority"]["total"], expected_points);
+        assert_eq!(result["assessment"]["recommended_urgency"], urgency);
+        assert_eq!(result["priority"]["total"], points);
         assert_eq!(result["priority"]["public_exposure_points"], 0);
         assert_eq!(result["assessment"]["needs_review"], true);
-        if !status.is_empty() {
-            assert_eq!(result["assessment"]["risk_verification"]["status"], status);
-        }
-        if expected_urgency == "Medium" {
+        assert_eq!(result["assessment"]["field_safety_review_required"], true);
+        assert_eq!(
+            result["assessment"]["risk_verification"]["status"],
+            "evidence_normalized"
+        );
+        assert_eq!(
+            result["assessment"]["risk_verification"]["inference_recheck"],
+            false
+        );
+        if urgency == "Medium" {
             assert_eq!(
                 result["assessment"]["risk_flags"]["immediate_danger"],
                 false
@@ -484,7 +445,7 @@ async fn reporter_contact_sheet_incomplete_detail_reuses_scope_and_overview() {
             let reply = match received.fetch_add(1, Ordering::SeqCst) {
                 0 => {
                     let mut c = combined_fixture();
-                    c.as_object_mut().unwrap().remove("v");
+                    c.as_object_mut().unwrap().remove("c");
                     c
                 }
                 1 => assessment_fixture(),
@@ -526,7 +487,7 @@ async fn reporter_fast_path_rechecks_negative_invalid_and_uncertain_results() {
     use axum::{routing::post, Json, Router};
     use std::sync::atomic::{AtomicUsize, Ordering};
     let mut incomplete = combined_fixture();
-    incomplete.as_object_mut().unwrap().remove("v");
+    incomplete.as_object_mut().unwrap().remove("c");
     let mut uncertain = combined_fixture();
     uncertain["q"] = json!("Low");
     let mut clipped = combined_fixture();
@@ -540,9 +501,9 @@ async fn reporter_fast_path_rechecks_negative_invalid_and_uncertain_results() {
         ),
         (json!({"legacy_shape":true}), 3),
         (incomplete, 2),
-        (uncertain, 3),
+        (uncertain, 1),
         (clipped, 3),
-        (unsupported_critical, 2),
+        (unsupported_critical, 1),
     ] {
         let calls = Arc::new(AtomicUsize::new(0));
         let received = calls.clone();
@@ -688,12 +649,12 @@ async fn reporter_fast_path_preserves_positive_evidence_on_conflicting_recheck()
             let reply = match received.fetch_add(1, Ordering::SeqCst) {
                 0 => {
                     let mut c = combined_fixture();
-                    c["q"] = json!("Low");
-                    c["e"][0]["r"] = json!(["danger", "blocked"]);
+                    c.as_object_mut().unwrap().remove("c");
+                    c["e"][0]["d"] =
+                        json!("collapsed stairs, rubble blocks the stairway and unprotected drop");
                     c
                 }
-                1 => scope_fixture(false, true, false, false),
-                2 => assessment_fixture(),
+                1 => assessment_fixture(),
                 _ => panic!("unexpected inference"),
             };
             Json(json!({"message":{"content":reply.to_string()},"done_reason":"stop"}))
@@ -715,7 +676,7 @@ async fn reporter_fast_path_preserves_positive_evidence_on_conflicting_recheck()
     .await
     .unwrap();
     server.abort();
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(result["scope_validation"]["decision"], "Facility Issue");
     assert_eq!(result["assessment"]["risk_flags"]["immediate_danger"], true);
     assert_eq!(

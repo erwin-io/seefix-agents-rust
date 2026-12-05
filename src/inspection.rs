@@ -12,11 +12,10 @@ const SCOPE: &str = include_str!("../sql/inspection_scope.txt");
 const USER: &str = include_str!("../sql/inspection_user.txt");
 const RECHECK: &str = include_str!("../sql/inspection_recheck.txt");
 const COMBINED: &str = include_str!("../sql/inspection_combined.txt");
-const RISK_VERIFY: &str = include_str!("../sql/inspection_risk_verify.txt");
 const MULTIPLE_PHOTOS: &str = "Assess every attached photo together; the first is the primary view. A visible issue in any photo can establish a maintenance issue. Classify the most safety-relevant issue, retain all relevant risk flags, and use photo numbers when useful. Clean or unrelated photos cannot negate a visible hazard.";
 pub const VERSION: &str = "facility-inspection-v18-shared-prompt-evidence-summary";
-pub const SINGLE_PASS_VERSION: &str = "facility-inspection-v24-risk-verification";
-pub const CONTACT_SHEET_VERSION: &str = "facility-inspection-v24-contact-sheet-risk-verification";
+pub const SINGLE_PASS_VERSION: &str = "facility-inspection-v25-observations-rust-urgency";
+pub const CONTACT_SHEET_VERSION: &str = "facility-inspection-v25-contact-sheet-rust-urgency";
 const DISPLAY_SUMMARY_MAX_CHARS: usize = 420;
 const COMPACT_OUTPUT_TOKENS: u32 = 224;
 const COMPACT_MULTI_PHOTO_TOKENS: u32 = 256;
@@ -77,6 +76,8 @@ struct Assessment {
     defect_findings: Option<Vec<DefectFinding>>,
     #[serde(skip)]
     risk_verification: Option<Value>,
+    #[serde(skip)]
+    field_safety_review_required: bool,
 }
 
 #[derive(Clone, Default, Deserialize, serde::Serialize)]
@@ -286,19 +287,16 @@ fn compact_schema() -> Value {
         "properties":{
             "s":{"type":"string","enum":["damage","blocked","other","normal","unrelated","unclear"]},
             "c":{"type":"string","enum":["electrical","structural","water","access","fixtures","sanitation","grounds","uncertain","none"]},
-            "u":{"type":"string","enum":["Low","Medium","High","Critical"]},
             "q":{"type":"string","enum":["Low","Medium","High"]},
-            "v":{"type":"boolean"},
             "e":{"type":"array","minItems":0,"maxItems":3,"items":{
                 "type":"object","additionalProperties":false,
                 "properties":{
                     "p":{"type":"string","maxLength":75},
-                    "d":{"type":"string","maxLength":100},
-                    "r":{"type":"array","items":{"type":"string","enum":["danger","electrical","fire","instability","flood","blocked","public"]},"maxItems":7}
-                },"required":["p","d","r"]
+                    "d":{"type":"string","maxLength":100}
+                },"required":["p","d"]
             }}
         },
-        "required":["s","c","u","q","v","e"]
+        "required":["s","c","q","e"]
     })
 }
 
@@ -349,6 +347,7 @@ pub(crate) fn describes_defect(text: &str) -> bool {
         "burn",
         "smoke",
         "fire",
+        "flame",
         "debris",
         "rubble",
         "missing",
@@ -440,16 +439,24 @@ fn parse_findings(entries: &[Value]) -> Option<Vec<DefectFinding>> {
     let mut findings: Vec<DefectFinding> = Vec::new();
     for entry in entries {
         let obj = entry.as_object()?;
-        if obj.len() != 3 || !["p", "d", "r"].iter().all(|key| obj.contains_key(*key)) {
+        if !["p", "d"].iter().all(|key| obj.contains_key(*key))
+            || obj
+                .keys()
+                .any(|key| !matches!(key.as_str(), "p" | "d" | "r"))
+        {
             return None;
         }
         let component = observation(&entry["p"]).filter(|s| within(s, 2, 75))?;
         let condition = observation(&entry["d"])?;
-        let risk_flags = compact_flags(&entry["r"])?;
+        let risk_flags = if entry.get("r").is_some() {
+            compact_flags(&entry["r"])?
+        } else {
+            Flags::default()
+        };
         if !describes_defect(&condition) {
             // A scene-only object is not a repair target; a claimed risk on
             // such an object is ambiguous and must be visually rechecked.
-            if entry["r"].as_array()?.is_empty() {
+            if entry["r"].as_array().is_none_or(Vec::is_empty) {
                 continue;
             }
             return None;
@@ -554,7 +561,6 @@ struct CompactCandidate {
 }
 
 fn compact_candidate(response: &Value) -> std::result::Result<CompactCandidate, &'static str> {
-    // Truncation or invalid JSON must never be promoted into a valid report.
     if response["done_reason"] == "length" {
         return Err("output_token_limit");
     }
@@ -563,10 +569,8 @@ fn compact_candidate(response: &Value) -> std::result::Result<CompactCandidate, 
         .ok_or("missing_content")?;
     let value: Value = serde_json::from_str(raw).map_err(|_| "invalid_json")?;
     let obj = value.as_object().ok_or("invalid_shape")?;
-    // Only a positive visual scope with bounded independent observations can
-    // skip screening. All negative/unclear scopes still get the old recheck.
-    let s = value["s"].as_str().ok_or("missing_scope")?;
-    if !matches!(s, "damage" | "blocked" | "other") {
+    let scope_code = value["s"].as_str().ok_or("missing_scope")?;
+    if !matches!(scope_code, "damage" | "blocked" | "other") {
         return Err("non_positive_scope");
     }
     let confidence = value["q"]
@@ -574,537 +578,378 @@ fn compact_candidate(response: &Value) -> std::result::Result<CompactCandidate, 
         .filter(|q| matches!(*q, "Low" | "Medium" | "High"))
         .ok_or("invalid_certainty")?;
     let entries = value["e"].as_array().ok_or("invalid_evidence")?;
-    let mut findings = parse_findings(entries).ok_or("incomplete_or_ungrounded_evidence")?;
-    if s == "blocked" {
-        for finding in &mut findings {
-            if risk_evidence("blocked_access_or_exit", &finding_text(finding)) {
-                finding.risk_flags.blocked_access_or_exit = true;
-            }
-        }
-    }
-    let mut flags = Flags::default();
-    for finding in &findings {
-        flags.preserve_positive(&finding.risk_flags);
-    }
-    // Scope claims must also undergo the risk verification gate.
-    if s == "blocked" {
-        flags.blocked_access_or_exit = true;
-    }
+    let findings = parse_findings(entries).ok_or("incomplete_or_ungrounded_evidence")?;
     let evidence: Vec<_> = findings.iter().map(finding_text).collect();
+    let mut claimed = Flags::default();
+    let mut supported = Flags::default();
+    for f in &findings {
+        claimed.preserve_positive(&f.risk_flags);
+        supported.preserve_positive(&evidence_risks(&f.component, &f.condition).0);
+    }
     let scope = ScopeEvidence {
         detected_subjects: findings.iter().map(|f| f.component.clone()).collect(),
         facility_visible: true,
         image_usable: true,
-        visible_damage: s == "damage",
-        blocked_access: s == "blocked" || flags.blocked_access_or_exit,
-        other_maintenance_issue: s == "other",
+        visible_damage: scope_code == "damage",
+        blocked_access: supported.blocked_access_or_exit,
+        other_maintenance_issue: scope_code == "other"
+            || (scope_code == "blocked" && !supported.blocked_access_or_exit),
         scope_reason: format!("Visible evidence: {}.", evidence[0]),
     };
-    let scope_confident = confidence != "Low";
-    let mut prior_supported = Flags::default();
-    for f in &findings {
-        prior_supported.preserve_positive(&supported_finding_flags(f));
-    }
-    let prior_flags = Some(prior_supported);
+    let prior_risk_audit =
+        json!({"raw_model_urgency":value["u"],"risk_flags":claimed,"findings":findings});
+    let prior_flags = Some(supported);
     let prior_evidence = evidence.clone();
-    let prior_risk_audit = json!({"raw_urgency":value["u"],"risk_flags":flags,"findings":findings});
     let assessment = (|| {
-        let fields = ["s", "c", "u", "q", "v", "e"];
-        if obj.len() != fields.len() || fields.iter().any(|key| !obj.contains_key(*key)) {
+        // Accept the old compact shape for in-flight/mock responses, but
+        // never allow its invented urgency/flags to affect effective policy.
+        if obj
+            .keys()
+            .any(|k| !matches!(k.as_str(), "s" | "c" | "q" | "e" | "u" | "v"))
+        {
             return None;
         }
         let category = compact_category(value["c"].as_str()?)?;
-        let urgency = serde_json::from_value::<Urgency>(value["u"].clone()).ok()?;
-        let review = value["v"].as_bool()?;
-        // Critical without an immediate-danger finding requires recheck,
-        // never an automatic downgrade. Hard policy still preserves flags.
-        if urgency == Urgency::Critical && !flags.immediate_danger {
-            return None;
-        }
-        let summary = format!("Visible defect: {}.", evidence[0]);
-        let serious = flags.immediate_danger
-            || flags.structural_instability_indicator
-            || flags.electrical_exposure
-            || flags.fire_or_smoke_indicator;
-        let a = Assessment {
+        let urgency = serde_json::from_value::<Urgency>(value["u"].clone())
+            .unwrap_or_else(|_| floor(category).unwrap_or(Urgency::Medium));
+        let mut a = Assessment {
             category: category.to_owned(),
-            summary,
+            summary: format!("Visible defect: {}.", evidence[0]),
             observed_evidence: evidence.iter().map(|e| format!("{e}.")).collect(),
             possible_causes: vec![],
-            risk_flags: flags,
+            risk_flags: claimed,
             recommended_urgency: urgency,
-            urgency_reason: format!("Preliminary {:?} urgency based on the recorded visible defects; severity requires field verification.", urgency),
-            // The model no longer guesses repair hours. Assemble emits null and
-            // the engine can apply auditable category-reference planning ranges.
+            urgency_reason: "Preliminary visible defect; field verification required.".into(),
             estimated_min_hours: 0.0,
             estimated_max_hours: 0.0,
-            analysis_certainty: if serious && confidence == "High" {"Medium"} else {confidence}.to_owned(),
-            needs_review: review || serious || category == "Other or Uncertain",
-            limitation: Some("Photo-based preliminary assessment only; verify hidden conditions, stability and repair requirements on site.".to_owned()),
+            analysis_certainty: confidence.to_owned(),
+            needs_review: true,
+            limitation: Some(
+                "Photo-based assessment; verify hidden conditions and repair requirements on site."
+                    .into(),
+            ),
             defect_findings: Some(findings),
             risk_verification: None,
+            field_safety_review_required: false,
         };
-        (a.fully_valid() && category != "Other or Uncertain").then_some(a)
+        normalize_evidence(&mut a, value["u"].clone());
+        a.fully_valid().then_some(a)
     })();
+    // A valid positive defect with low certainty is a human-review case, not
+    // grounds to spend additional GPU/CPU inference trying to certify safety.
     Ok(CompactCandidate {
         scope,
         assessment,
         prior_flags,
         prior_evidence,
         prior_risk_audit,
-        scope_confident,
+        scope_confident: true,
     })
 }
-
-const RISK_KEYS: [&str; 7] = [
-    "immediate_danger",
-    "structural_instability_indicator",
-    "electrical_exposure",
-    "fire_or_smoke_indicator",
-    "active_flooding",
-    "blocked_access_or_exit",
-    "public_access_exposure",
-];
 
 fn contains_any(text: &str, terms: &[&str]) -> bool {
     terms.iter().any(|term| text.contains(term))
 }
 
-/// These broad textual anchors identify potential inconsistencies, not
-/// independent visual proof. Missing anchors trigger a separate visual
-/// recheck; they are never a standalone reason to dismiss a safety concern.
-fn risk_evidence(key: &str, text: &str) -> bool {
-    let text = text.to_ascii_lowercase();
-    let surface_only = contains_any(
-        &text,
+// These rules grade recorded visible facts, not the actual engineering
+// condition. Explicit physical hazards can escalate without any model risk
+// label; vague labels and proximity to a component cannot prove instability.
+fn evidence_risks(component: &str, condition: &str) -> (Flags, bool) {
+    let p = component.to_ascii_lowercase();
+    let d = condition.to_ascii_lowercase();
+    let t = format!("{p}: {d}");
+    let positive = |terms: &[&str]| {
+        terms.iter().any(|term| {
+            d.contains(term)
+                && !d.contains(&format!("no {term}"))
+                && !d.contains(&format!("no visible {term}"))
+                && !d.contains(&format!("not {term}"))
+                && !d.contains(&format!("without {term}"))
+        })
+    };
+    let support = contains_any(
+        &t,
         &[
-            "chip",
-            "stain",
-            "worn",
-            "wear",
-            "peel",
-            "scuff",
-            "scratch",
-            "discolor",
-            "hairline",
-            "surface finish",
-        ],
-    ) && !contains_any(
-        &text,
-        &[
-            "anchor",
-            "post base",
-            "guardrail",
             "railing",
             "rail post",
-            "support",
+            "guardrail",
+            "handrail",
+            "anchor",
+            "post base",
             "beam",
             "column",
+            "support",
+            "foundation",
             "load-bearing",
-            "separat",
-            "deep",
-            "collapse",
-            "broken",
-            "loose",
-            "exposed wire",
-            "obstruct",
-            "rubble",
-            "flame",
-            "smoke",
-            "flood",
+            "retaining wall",
+            "ceiling",
+            "slab",
+            "stair",
+            "wall",
+            "floor",
+            "structure",
         ],
     );
-    match key {
-        "immediate_danger" => {
-            contains_any(
-                &text,
-                &[
-                    "collaps",
-                    "falling",
-                    "unprotected drop",
-                    "unguarded edge",
-                    "open drop",
-                    "live wire",
-                    "bare wire",
-                    "exposed wire",
-                    "spark",
-                    "flame",
-                    "smoke",
-                    "active fire",
-                    "blocked exit",
-                    "rubble",
-                    "hanging",
-                    "dangling",
-                    "detached overhead",
-                    "gas leak",
-                    "severe flooding",
-                    "missing guardrail",
-                    "open shaft",
-                ],
-            ) && !surface_only
-        }
-        "structural_instability_indicator" => {
-            contains_any(
-                &text,
-                &[
-                    "crack", "separat", "fractur", "spall", "loose", "detach", "collapse",
-                    "broken", "deform", "sag", "buckl", "displac", "unstable", "tilt", "missing",
-                ],
-            ) && contains_any(
-                &text,
-                &[
-                    "anchor",
-                    "post base",
-                    "rail",
-                    "support",
-                    "wall",
-                    "beam",
-                    "column",
-                    "slab",
-                    "ceiling",
-                    "stair",
-                    "floor",
-                    "structure",
-                    "foundation",
-                    "load-bearing",
-                ],
-            ) && !surface_only
-        }
-        "electrical_exposure" => contains_any(
-            &text,
-            &[
-                "exposed wire",
-                "bare wire",
-                "wiring",
-                "electrical",
-                "live conductor",
-                "spark",
-                "damaged cable",
-                "open outlet",
-                "broken outlet",
-                "open panel",
-            ],
-        ),
-        "fire_or_smoke_indicator" => contains_any(
-            &text,
-            &["flame", "smoke", "fire", "burn", "scorch", "charred"],
-        ),
-        "active_flooding" => contains_any(
-            &text,
-            &[
-                "flood",
-                "flowing water",
-                "gushing",
-                "overflow",
-                "running water",
-                "water pooling",
-                "standing water",
-            ],
-        ),
-        "blocked_access_or_exit" => contains_any(
-            &text,
-            &[
-                "block",
-                "obstruct",
-                "rubble",
-                "debris",
-                "collapsed",
-                "impassable",
-            ],
-        ),
-        "public_access_exposure" => contains_any(
-            &text,
-            &[
-                "public",
-                "pedestrian",
-                "person",
-                "people",
-                "occupied",
-                "student",
-                "shared",
-                "in use",
-                "busy",
-                "passerby",
-                "accessible route",
-            ],
-        ),
-        _ => false,
-    }
-}
-
-fn supported_finding_flags(f: &DefectFinding) -> Flags {
-    let flags = serde_json::to_value(&f.risk_flags).unwrap();
-    let text = finding_text(f);
-    let mut supported = json!({});
-    for key in RISK_KEYS {
-        if flags[key] == true && risk_evidence(key, &text) {
-            supported[key] = json!(true);
-        }
-    }
-    serde_json::from_value(supported).unwrap_or_default()
-}
-
-fn assessment_supported_flags(a: &Assessment) -> Flags {
-    let mut supported = json!({});
-    if let Some(findings) = &a.defect_findings {
-        let mut flags = Flags::default();
-        for f in findings {
-            flags.preserve_positive(&supported_finding_flags(f));
-        }
-        return flags;
-    } else {
-        let flags = serde_json::to_value(&a.risk_flags).unwrap();
-        for key in RISK_KEYS {
-            if flags[key] == true
-                && a.observed_evidence
-                    .iter()
-                    .any(|text| risk_evidence(key, text))
-            {
-                supported[key] = json!(true);
-            }
-        }
-    }
-    serde_json::from_value(supported).unwrap_or_default()
-}
-
-fn unsupported_risks(a: &Assessment) -> Vec<&'static str> {
-    let flags = serde_json::to_value(&a.risk_flags).unwrap();
-    let supported = serde_json::to_value(assessment_supported_flags(a)).unwrap();
-    let mut unsupported: Vec<_> = RISK_KEYS
-        .into_iter()
-        .filter(|key| flags[*key] == true && supported[*key] != true)
-        .collect();
-    if a.recommended_urgency == Urgency::Critical && supported["immediate_danger"] != true {
-        unsupported.push("critical_without_visible_immediate_harm");
-    }
-    // A High label with no stated serious risk is not automatically wrong,
-    // but a scan whose only findings are ordinary surface wear merits recheck.
-    if a.recommended_urgency == Urgency::High
-        && a.category == "Structural and Surface Damage"
-        && !RISK_KEYS[..6].iter().any(|key| supported[*key] == true)
-        && !a.observed_evidence.is_empty()
-        && a.observed_evidence.iter().all(|e| {
-            let t = e.to_ascii_lowercase();
-            contains_any(
-                &t,
-                &[
-                    "chip",
-                    "stain",
-                    "worn",
-                    "wear",
-                    "peel",
-                    "scuff",
-                    "scratch",
-                    "hairline",
-                    "surface finish",
-                ],
-            ) && !contains_any(
-                &t,
-                &[
-                    "anchor",
-                    "post base",
-                    "rail",
-                    "support",
-                    "beam",
-                    "column",
-                    "separat",
-                    "deep",
-                    "collapse",
-                    "broken",
-                    "loose",
-                    "rubble",
-                    "obstruct",
-                ],
-            )
-        })
-    {
-        unsupported.push("high_with_surface_only_evidence");
-    }
-    if flags["structural_instability_indicator"] != true
-        && a.observed_evidence.iter().any(|text| {
-            let t = text.to_ascii_lowercase();
-            contains_any(
-                &t,
-                &[
-                    "anchor",
-                    "rail post",
-                    "railing post",
-                    "guardrail post",
-                    "post base",
-                ],
-            ) && contains_any(
-                &t,
-                &[
-                    "separat",
-                    "detach",
-                    "loose",
-                    "displac",
-                    "broken",
-                    "deep crack",
-                    "collapse",
-                ],
-            )
-        })
-    {
-        unsupported.push("protective_support_damage_requires_review");
-    }
-    unsupported
-}
-
-fn risk_snapshot(a: &Assessment) -> Value {
-    json!({"urgency":a.recommended_urgency,"risk_flags":a.risk_flags,
-        "observed_evidence":a.observed_evidence,"category":a.category,
-        "analysis_certainty":a.analysis_certainty})
-}
-
-/// Resolve contradictions using one separately prompted visual check of all
-/// available views, without captions or the first model's labels. Preserve
-/// credible earlier safety observations; on failed/ambiguous verification
-/// retain conservative urgency and require human review.
-async fn verify_risk_claims(
-    ollama: &Ollama,
-    mut first: Assessment,
-    mut messages: Value,
-    context: u32,
-    budget: u32,
-    keep_alive: &str,
-) -> (Assessment, bool) {
-    let disputed = unsupported_risks(&first);
-    if disputed.is_empty() {
-        return (first, false);
-    }
-    let before = risk_snapshot(&first);
-    let supported = assessment_supported_flags(&first);
-    eprintln!(
-        "SEEFIX reporter risk_verification triggered claims={}",
-        disputed.join(",")
+    let protective = contains_any(
+        &t,
+        &[
+            "rail",
+            "anchor",
+            "post base",
+            "beam",
+            "column",
+            "support",
+            "foundation",
+            "load-bearing",
+        ],
     );
-    messages[0]["content"] = json!("Independently re-examine every attached visual panel. Verify the actual defect and severity, not an earlier AI label. Use only the visible evidence. Return compact JSON, and never certify safety.");
-    let checked = tokio::time::timeout(
-        std::time::Duration::from_secs(45),
-        ollama.chat(messages, compact_schema(), context, budget, keep_alive),
+    let support_review = protective
+        && positive(&[
+            "crack", "chip", "separat", "spall", "loose", "detach", "displac", "broken", "corrod",
+            "rust", "deform", "bent", "lean", "sag", "collapse",
+        ]);
+    let actual_displacement = positive(&[
+        "collapsed",
+        "displaced",
+        "buckled",
+        "sagging",
+        "deformed",
+        "severely bent",
+        "visibly loose",
+        "loose post",
+        "loose railing",
+        "detached post",
+        "detached railing",
+        "post detached",
+        "post loose",
+        "broken support",
+        "broken post",
+        "missing guardrail",
+        "railing leaning",
+        "post leaning",
+        "railing detached",
+    ]);
+    let component_itself = contains_any(
+        &p,
+        &[
+            "railing",
+            "rail post",
+            "guardrail",
+            "handrail",
+            "beam",
+            "column",
+            "support",
+            "foundation",
+        ],
+    ) && !contains_any(
+        &p,
+        &[
+            "concrete at",
+            "concrete around",
+            "surface",
+            "finish",
+            "paint",
+            "near",
+            "beside",
+            "adjacent",
+        ],
+    );
+    let instability = support
+        && (actual_displacement
+            || (component_itself && positive(&["loose", "detached", "broken", "leaning", "bent"]))
+            || positive(&[
+                "deep crack through",
+                "wide structural crack",
+                "separated support",
+                "support failed",
+                "support separation",
+                "cracked and displaced",
+            ]));
+    let electrical = positive(&[
+        "bare wire",
+        "exposed wire",
+        "exposed wiring",
+        "live wire",
+        "exposed conductor",
+        "sparking",
+        "open electrical panel",
+        "broken outlet",
+        "damaged cable",
+    ]);
+    let fire = positive(&[
+        "flames",
+        "flame",
+        "active fire",
+        "visible smoke",
+        "smoke rising",
+        "smoke coming",
+        "smoke from",
+        "smoke billowing",
+        "thick smoke",
+        "burn",
+        "scorch",
+        "charred",
+    ]);
+    let flooding = positive(&[
+        "flood",
+        "gushing",
+        "flowing water",
+        "water pouring",
+        "overflow",
+        "running water",
+    ]);
+    let blocked = positive(&[
+        "blocked",
+        "obstruct",
+        "impassable",
+        "covered by rubble",
+        "rubble covers",
+        "debris blocking",
+    ]) && contains_any(
+        &t,
+        &[
+            "stair", "exit", "route", "access", "walkway", "door", "corridor", "passage", "path",
+        ],
+    );
+    let direct_danger = positive(&[
+        "unprotected drop",
+        "unguarded edge",
+        "open drop",
+        "missing guardrail",
+        "open shaft",
+        "falling debris",
+        "falling concrete",
+        "hanging concrete",
+        "dangling heavy",
+        "active flame",
+        "active fire",
+        "flames",
+        "visible smoke",
+        "smoke rising",
+        "smoke coming",
+        "smoke from",
+        "smoke billowing",
+        "thick smoke",
+        "sparking",
+        "exposed live wire",
+        "live exposed wire",
+        "blocked sole exit",
+        "only exit blocked",
+        "blocked emergency exit",
+    ]) || (instability
+        && positive(&["collapsed", "collapsing"])
+        && contains_any(
+            &t,
+            &[
+                "stair", "wall", "ceiling", "support", "beam", "column", "slab",
+            ],
+        ));
+    let public = positive(&[
+        "person using",
+        "person on",
+        "people using",
+        "pedestrians using",
+        "student on",
+        "occupied stair",
+        "occupied walkway",
+        "public access",
+        "shared access",
+        "shared walkway",
+        "passerby on",
+    ]);
+    (
+        Flags {
+            immediate_danger: direct_danger,
+            electrical_exposure: electrical,
+            fire_or_smoke_indicator: fire,
+            structural_instability_indicator: instability,
+            active_flooding: flooding,
+            blocked_access_or_exit: blocked,
+            public_access_exposure: public,
+        },
+        support_review,
     )
-    .await;
-    if let Ok(Ok(response)) = checked {
-        if let Ok(candidate) = compact_candidate(&response) {
-            if candidate.scope_confident {
-                if let Some(mut verified) = candidate.assessment {
-                    if unsupported_risks(&verified).is_empty() {
-                        let after = risk_snapshot(&verified);
-                        let verified_flags = serde_json::to_value(&verified.risk_flags).unwrap();
-                        let first_supported = serde_json::to_value(&supported).unwrap();
-                        let prior_credible_missing = RISK_KEYS[..6].iter().any(|key| {
-                            first_supported[*key] == true && verified_flags[*key] != true
-                        }) || (disputed
-                            .contains(&"protective_support_damage_requires_review")
-                            && verified_flags["structural_instability_indicator"] != true);
-                        if prior_credible_missing {
-                            // Never let a cleaner view erase credible danger.
-                            // Retain its source evidence and remove only a
-                            // disputed flag explicitly not supported by either pass.
-                            let mut flags = supported.clone();
-                            flags.preserve_positive(&verified.risk_flags);
-                            if disputed.contains(&"protective_support_damage_requires_review") {
-                                flags.structural_instability_indicator = true;
-                                first.recommended_urgency =
-                                    first.recommended_urgency.max(Urgency::High);
-                            }
-                            first.risk_flags = flags;
-                            // An unsupported Critical label cannot override a
-                            // verified High concern. Preserve any actual earlier
-                            // immediate-danger evidence and all credible risks.
-                            let prior_priority = if first.recommended_urgency == Urgency::Critical
-                                && !supported.immediate_danger
-                            {
-                                Urgency::High
-                            } else {
-                                first.recommended_urgency
-                            };
-                            first.recommended_urgency =
-                                prior_priority.max(verified.recommended_urgency);
-                            if let Some(findings) = first.defect_findings.as_mut() {
-                                for f in findings.iter_mut() {
-                                    f.risk_flags = supported_finding_flags(f);
-                                }
-                                if let Some(additional) = verified.defect_findings.take() {
-                                    for f in additional {
-                                        if !findings
-                                            .iter()
-                                            .any(|old| finding_text(old) == finding_text(&f))
-                                        {
-                                            findings.push(f);
-                                        }
-                                    }
-                                }
-                            }
-                            for e in verified.observed_evidence {
-                                if !first.observed_evidence.contains(&e) {
-                                    first.observed_evidence.push(e);
-                                }
-                            }
-                            first.needs_review = true;
-                            first.risk_verification = Some(
-                                json!({"status":"conflicting_credible_evidence", "disputed":disputed, "initial":before,"recheck":after}),
-                            );
-                            first.limitation=Some("Visual risk checks disagree; credible earlier hazards retained. Qualified field verification is required.".into());
-                            return (first, false);
-                        }
-                        if supported.public_access_exposure
-                            && !verified.risk_flags.public_access_exposure
-                        {
-                            if let Some(earlier) = first.defect_findings.as_ref() {
-                                if let Some(findings) = verified.defect_findings.as_mut() {
-                                    for f in earlier {
-                                        let flags = supported_finding_flags(f);
-                                        if flags.public_access_exposure
-                                            && !findings
-                                                .iter()
-                                                .any(|old| finding_text(old) == finding_text(f))
-                                        {
-                                            let mut f = f.clone();
-                                            f.risk_flags = flags;
-                                            verified
-                                                .observed_evidence
-                                                .push(format!("{}.", finding_text(&f)));
-                                            findings.push(f);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        verified.risk_flags.preserve_positive(&supported);
-                        verified.needs_review = true;
-                        verified.risk_verification = Some(
-                            json!({"status":"rechecked","disputed":disputed,"initial":before,"recheck":after}),
-                        );
-                        verified.limitation=Some("Risk classification independently rechecked on the provided visual input; confirm actual conditions in the field.".into());
-                        return (verified, true);
-                    }
-                }
-            }
+}
+
+fn normalize_evidence(a: &mut Assessment, raw_model_urgency: Value) {
+    let claimed = a.risk_flags.clone();
+    let original = serde_json::to_value(&claimed).unwrap();
+    let mut flags = Flags::default();
+    let mut field_review = false;
+    if let Some(findings) = a.defect_findings.as_mut() {
+        for f in findings {
+            let (risk, review) = evidence_risks(&f.component, &f.condition);
+            f.risk_flags = risk.clone();
+            flags.preserve_positive(&risk);
+            field_review |= review;
+        }
+    } else {
+        for e in &a.observed_evidence {
+            let (risk, review) = evidence_risks("", e);
+            flags.preserve_positive(&risk);
+            field_review |= review;
         }
     }
-    // Unverified public exposure is not a proven priority bonus. Retain
-    // safety flags and urgency, rather than declaring the reported area safe.
-    if !supported.public_access_exposure {
-        first.risk_flags.public_access_exposure = false;
-        if let Some(findings) = first.defect_findings.as_mut() {
-            for f in findings {
-                if !risk_evidence("public_access_exposure", &finding_text(f)) {
-                    f.risk_flags.public_access_exposure = false;
-                }
-            }
+    let normalized = serde_json::to_value(&flags).unwrap();
+    let unsupported: Vec<_> = [
+        "immediate_danger",
+        "structural_instability_indicator",
+        "electrical_exposure",
+        "fire_or_smoke_indicator",
+        "active_flooding",
+        "blocked_access_or_exit",
+        "public_access_exposure",
+    ]
+    .into_iter()
+    .filter(|key| original[*key] == true && normalized[*key] != true)
+    .collect();
+    let safety_flags = flags.structural_instability_indicator
+        || flags.electrical_exposure
+        || flags.fire_or_smoke_indicator
+        || flags.active_flooding
+        || flags.blocked_access_or_exit;
+    // No unsupported model urgency/boolean may create a Critical score.
+    let mut urgency = floor(&a.category).unwrap_or(Urgency::Medium);
+    if safety_flags {
+        urgency = urgency.max(Urgency::High);
+    }
+    if flags.immediate_danger {
+        urgency = Urgency::Critical;
+    }
+    // Inconclusive safety claims remain prominent for staff, separately
+    // from routine maintenance scoring. Never treat this as safety clearance.
+    field_review |= flags.immediate_danger
+        || safety_flags
+        || unsupported
+            .iter()
+            .any(|key| *key != "public_access_exposure")
+        || matches!(raw_model_urgency.as_str(), Some("Critical" | "High"))
+            && !safety_flags
+            && !flags.immediate_danger;
+    a.field_safety_review_required = field_review;
+    a.needs_review = true;
+    if field_review && a.analysis_certainty == "High" {
+        a.analysis_certainty = "Medium".into();
+    }
+    if a.defect_findings.is_none() {
+        if let Some(first) = a.observed_evidence.first() {
+            a.summary = format!(
+                "Visible defect: {}.",
+                first.trim_end_matches(['.', '!', '?'])
+            );
         }
     }
-    if disputed.contains(&"protective_support_damage_requires_review") {
-        first.recommended_urgency = first.recommended_urgency.max(Urgency::High);
-        first.risk_flags.structural_instability_indicator = true;
+    a.recommended_urgency = urgency;
+    a.risk_flags = flags;
+    a.urgency_reason=format!("Rust calculated {:?} from recorded visible evidence and category floor; no photo establishes engineering safety.",urgency);
+    if field_review {
+        a.limitation=Some("Prompt qualified field safety review required; do not rely on damaged supports or assume the area is safe. Actual stability, access controls and repair scope must be verified on site.".into());
     }
-    first.needs_review = true;
-    first.limitation=Some("Risk verification was inconclusive. Conservative safety priority retained; immediate on-site review may be needed. No safety certification.".into());
-    first.risk_verification =
-        Some(json!({"status":"unresolved","disputed":disputed,"initial":before}));
-    (first, false)
+    a.risk_verification = Some(
+        json!({"status":"evidence_normalized","raw_model_urgency":raw_model_urgency,
+        "raw_claimed_flags":original,"unsupported_claims":unsupported,"effective_evidence_flags":normalized,
+        "field_safety_review_required":field_review,"inference_recheck":false}),
+    );
 }
 
 impl Flags {
@@ -1158,6 +1003,24 @@ pub async fn infer_with_mode(
 /// photo in one visual input. Uncertain/non-positive results still use the
 /// original distinct images for verification.
 #[allow(clippy::too_many_arguments)]
+fn visual_metadata(metadata: &Value) -> Value {
+    let mut copy = metadata.clone();
+    if let Some(obj) = copy.as_object_mut() {
+        for key in ["description", "notes"] {
+            if let Some(text) = obj.get(key).and_then(Value::as_str) {
+                let human=text.split("Supplemental AI image descriptions (DeepAI; unverified, not reporter statements):").next().unwrap_or_default().trim();
+                let bounded: String = human.chars().take(400).collect();
+                if bounded.is_empty() {
+                    obj.remove(key);
+                } else {
+                    obj.insert(key.to_owned(), json!(bounded));
+                }
+            }
+        }
+    }
+    copy
+}
+
 pub async fn infer_with_overview(
     ollama: &Ollama,
     images: &[String],
@@ -1169,6 +1032,7 @@ pub async fn infer_with_overview(
     overview: Option<&str>,
 ) -> crate::report_engine::Result<Value> {
     let overview = overview.filter(|_| single_pass && images.len() > 1);
+    let metadata = visual_metadata(metadata);
     let messages = |prompt: &str, include_metadata: bool| {
         let mut content = if images.len() > 1 {
             format!("{MULTIPLE_PHOTOS}\n\n{prompt}")
@@ -1193,7 +1057,7 @@ pub async fn infer_with_overview(
         if let Some(sheet) = overview {
             let content = payload[1]["content"].as_str().unwrap_or_default();
             payload[1]["content"] = json!(format!(
-                "The one attached image is a numbered contact sheet of {} distinct original photos, not a continuous scene. Inspect every numbered panel; a visible hazard in any panel counts. Panel labels and padding are not evidence. Captions may refer to original submission order, so do not assume a caption matches a panel. If small details are unclear, use Low certainty.\n\n{content}", images.len()
+                "The one attached image is a numbered contact sheet of {} distinct original photos, not a continuous scene. Inspect every numbered panel; a visible hazard in any panel counts. Panel labels and padding are not evidence. If small details are unclear, use Low certainty.\n\n{content}", images.len()
             ));
             payload[1]["images"] = json!([sheet]);
         }
@@ -1222,34 +1086,9 @@ pub async fn infer_with_overview(
                 match compact_candidate(&response) {
                     Ok(parsed) if parsed.scope_confident && parsed.assessment.is_some() => {
                         eprintln!("SEEFIX reporter inference_path=single_pass compact=true contact_sheet={}", overview.is_some());
-                        let mut scope = parsed.scope;
-                        let (assessment, replaced) = verify_risk_claims(
-                            ollama,
-                            parsed.assessment.unwrap(),
-                            overview_messages(RISK_VERIFY, false),
-                            context,
-                            tokens.min(budget),
-                            keep_alive,
-                        )
-                        .await;
-                        if replaced {
-                            scope.blocked_access = assessment.risk_flags.blocked_access_or_exit;
-                            // The verifier established a positive facility
-                            // issue even if it corrected the earlier blocked
-                            // scope claim to a different defect type.
-                            if !scope.visible_damage && !scope.blocked_access {
-                                scope.other_maintenance_issue = true;
-                            }
-                            scope.detected_subjects = assessment
-                                .defect_findings
-                                .as_ref()
-                                .map(|fs| fs.iter().map(|f| f.component.clone()).collect())
-                                .unwrap_or_default();
-                            scope.scope_reason = assessment.summary.clone();
-                        }
                         return Ok(assemble_overview(
-                            scope,
-                            Some(assessment),
+                            parsed.scope,
+                            parsed.assessment,
                             overview.is_some(),
                         ));
                     }
@@ -1378,20 +1217,8 @@ pub async fn infer_with_overview(
         if disagreement {
             result.needs_review = true;
         }
-        let budget = if images.len() > 1 {
-            COMPACT_MULTI_PHOTO_TOKENS
-        } else {
-            COMPACT_OUTPUT_TOKENS
-        };
-        let (mut result, _) = verify_risk_claims(
-            ollama,
-            result,
-            overview_messages(RISK_VERIFY, false),
-            context,
-            tokens.min(budget),
-            keep_alive,
-        )
-        .await;
+        let raw = json!(result.recommended_urgency);
+        normalize_evidence(&mut result, raw);
         if !earlier_risk_audit.is_null() {
             let audit = result
                 .risk_verification
@@ -1435,8 +1262,13 @@ fn assemble(scope: ScopeEvidence, mut detailed: Option<Assessment>) -> Value {
     // Shared postprocessing preserves the exact output contract in both modes.
     if let Some(a) = detailed.as_mut() {
         if scope.blocked_access {
-            a.risk_flags.blocked_access_or_exit = true;
+            if a.risk_verification.is_none() {
+                a.risk_flags.blocked_access_or_exit = true;
+            }
             a.needs_review = true;
+            if !a.risk_flags.blocked_access_or_exit {
+                a.field_safety_review_required = true;
+            }
         }
         if !scope.image_usable {
             a.needs_review = true;
@@ -1475,6 +1307,10 @@ fn assemble(scope: ScopeEvidence, mut detailed: Option<Assessment>) -> Value {
             ("public_access_exposure", "The issue may expose a public access area."),
         ].into_iter().filter_map(|(key, label)| (flags[key] == true).then_some(label)).collect();
         let followup = assessment.needs_review.then_some("Can Maintenance Office staff inspect and confirm the affected area?");
+        if assessment.field_safety_review_required && !summary.contains("inspection") && !summary.contains("site review") {
+            let note="Prompt qualified field safety review required; actual support stability is unverified.";
+            if summary.chars().count()+1+note.chars().count()<=DISPLAY_SUMMARY_MAX_CHARS {summary.push(' ');summary.push_str(note);}
+        }
         let grounded = assessment.defect_findings.is_some();
         let mut value = json!({
             "category":assessment.category,"summary":summary,"observed_evidence":assessment.observed_evidence,
@@ -1482,7 +1318,7 @@ fn assemble(scope: ScopeEvidence, mut detailed: Option<Assessment>) -> Value {
             "recommended_urgency":assessment.recommended_urgency,"urgency_reasons":[assessment.urgency_reason],
             "estimated_min_hours":assessment.estimated_min_hours,"estimated_max_hours":assessment.estimated_max_hours,
             "duration_assumptions":["Preliminary estimate based on visible scope and report context."],
-            "analysis_certainty":assessment.analysis_certainty,"needs_review":assessment.needs_review,
+            "analysis_certainty":assessment.analysis_certainty,"needs_review":assessment.needs_review,"field_safety_review_required":assessment.field_safety_review_required,
             "follow_up_questions":followup.into_iter().collect::<Vec<_>>(),
             "limitations":assessment.limitation.filter(|value| !value.is_empty()).into_iter().collect::<Vec<_>>(),
         });
@@ -1514,12 +1350,16 @@ pub fn apply_policy(
     let category = assessment["category"]
         .as_str()
         .ok_or("Assessment category missing")?;
-    let raw: Urgency = serde_json::from_value(assessment["recommended_urgency"].clone())?;
+    let normalized: Urgency = serde_json::from_value(assessment["recommended_urgency"].clone())?;
+    let raw = serde_json::from_value::<Urgency>(
+        assessment["risk_verification"]["raw_model_urgency"].clone(),
+    )
+    .unwrap_or(normalized);
     let original_review = assessment["needs_review"] == true;
     let unresolved_risk = assessment["risk_verification"]["status"] == "unresolved";
     let flags = &assessment["risk_flags"];
     let mut review = original_review;
-    let mut effective = raw;
+    let mut effective = normalized;
     let mut reasons: Vec<String> = Vec::new();
     let mut raise = |urgency: Urgency, reason: String| {
         if urgency > effective {
@@ -1614,11 +1454,16 @@ pub fn apply_policy(
     }
     if let Some(status) = assessment["risk_verification"]["status"].as_str() {
         match status {
+            "evidence_normalized" => reasons.push("Urgency and priority calculated from concrete visual observations, not AI severity labels.".into()),
             "rechecked" => reasons.push("Risk claims were visually rechecked; priority uses the rechecked evidence and safety floor.".into()),
             "unresolved" => reasons.push("Risk verification inconclusive; conservative safety priority retained pending prompt human review. Unverified public exposure does not add points.".into()),
             "conflicting_credible_evidence" => reasons.push("Risk checks disagree; credible earlier safety observations retained for review.".into()),
             _ => {}
         }
+    }
+    if assessment["field_safety_review_required"] == true {
+        review = true;
+        reasons.push("Prompt qualified field safety review required; the advisory maintenance score is not a safety clearance.".into());
     }
     if reasons.is_empty() {
         reasons.push("Model urgency already satisfies deterministic SEEFIX policy.".into());
@@ -1635,7 +1480,7 @@ pub fn apply_policy(
     assessment["recommended_urgency"] = json!(effective);
     assessment["needs_review"] = json!(review);
     result["policy"] = json!({"raw_urgency":raw,"effective_urgency":effective,"policy_applied":effective != raw || review != original_review,
-        "policy_version":"facility-policy-v2-maintenance-office","reason":reasons.join(" "),"needs_review":review});
+        "policy_version":"facility-policy-v3-evidence-grounded","reason":reasons.join(" "),"needs_review":review});
     result["priority"] = json!(priority);
     Ok(())
 }
@@ -1684,14 +1529,15 @@ mod tests {
         let result = assemble(c.scope, c.assessment);
         let a = &result["assessment"];
         assert_eq!(a["defect_findings"].as_array().unwrap().len(), 1);
-        assert_eq!(a["risk_flags"]["structural_instability_indicator"], true);
+        assert_eq!(a["risk_flags"]["structural_instability_indicator"], false);
+        assert_eq!(a["field_safety_review_required"], true);
         assert_eq!(a["risk_flags"]["immediate_danger"], false);
-        assert_eq!(a["risk_flags"]["public_access_exposure"], true);
+        assert_eq!(a["risk_flags"]["public_access_exposure"], false);
         assert_eq!(a["analysis_certainty"], "Medium");
         assert!(a["summary"]
             .as_str()
             .unwrap()
-            .contains("qualified on-site inspection"));
+            .contains("qualified field safety review"));
         assert_eq!(a["needs_review"], true);
         assert!(a["summary"].as_str().unwrap().contains("railing post base"));
         assert!(!a.to_string().contains("blue pipe"));
@@ -1703,12 +1549,12 @@ mod tests {
             &scoring::Context::default(),
         )
         .unwrap();
-        assert_eq!(result["assessment"]["recommended_urgency"], "High");
-        assert_eq!(result["priority"]["total"], 85);
+        assert_eq!(result["assessment"]["recommended_urgency"], "Medium");
+        assert_eq!(result["priority"]["total"], 50);
     }
 
     #[test]
-    fn compact_requires_visual_defect_and_rechecks_unsupported_critical() {
+    fn compact_requires_visual_defect_and_normalizes_unsupported_critical() {
         let response = |e: Value, urgency: &str| {
             json!({"message":{"content":json!({
             "s":"damage","c":"structural","u":urgency,"q":"High","v":false,"e":e
@@ -1729,10 +1575,26 @@ mod tests {
             "Critical",
         ))
         .unwrap();
-        assert!(c.assessment.is_none());
+        assert_eq!(c.assessment.unwrap().recommended_urgency, Urgency::Medium);
         // Real visible immediate dangers remain Critical and are never suppressed.
         let c = compact_candidate(&response(json!([{"p":"stairway edge","d":"collapsed concrete and unprotected drop","r":["danger","instability"]}]),"Critical")).unwrap();
         assert_eq!(c.assessment.unwrap().recommended_urgency, Urgency::Critical);
+    }
+
+    #[test]
+    fn objective_evidence_can_escalate_without_model_flags_and_fixture_words_do_not() {
+        let (risk, review) = evidence_risks("railing post", "visibly loose and leaning");
+        assert!(risk.structural_instability_indicator && review);
+        assert!(!risk.immediate_danger);
+        let (risk, _) = evidence_risks("stairway edge", "collapsed stairs and unprotected drop");
+        assert!(risk.immediate_danger);
+        let (risk, _) = evidence_risks("smoke detector", "smoke detector cover broken");
+        assert!(!risk.immediate_danger && !risk.fire_or_smoke_indicator);
+        let (risk, _) = evidence_risks(
+            "stair tread",
+            "chipped paint; person visible in the distance",
+        );
+        assert!(!risk.public_access_exposure && !risk.immediate_danger);
     }
 
     #[test]
