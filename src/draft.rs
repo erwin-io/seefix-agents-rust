@@ -156,7 +156,7 @@ pub async fn generate(
         "generationMode":"defect_grounded","sourceModelId":model_id,
         "sourceAssessmentPromptVersion":result["prompt_version"],"maintenanceRequestPromptVersion":VERSION,
         "rawUrgency":policy["raw_urgency"],"effectiveUrgency":policy["effective_urgency"],
-        "policyReason":policy["reason"],"visibleEvidence":defect_observations(a),"defectFindings":a["defect_findings"],"riskFlags":a["risk_flags"],
+        "policyReason":policy["reason"],"visibleEvidence":defect_observations(a),"defectFindings":a["defect_findings"],"riskFlags":a["risk_flags"],"riskVerification":a["risk_verification"],
         "laborEstimateBasis":planning.labor_basis,
         "manpowerEstimateBasis":planning.crew_basis,
         "durationEstimateBasis":planning.duration_basis,

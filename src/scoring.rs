@@ -75,6 +75,20 @@ pub fn calculate(urgency: Urgency, public: bool, c: &Context) -> PriorityBreakdo
 mod tests {
     use super::*;
     #[test]
+    fn urgency_is_not_inflated_by_uncorroborated_repeated_submissions() {
+        let clean = Context::default();
+        assert_eq!(calculate(Urgency::Medium, false, &clean).total, 50);
+        assert_eq!(calculate(Urgency::High, false, &clean).total, 75);
+        assert_eq!(calculate(Urgency::Low, false, &clean).total, 25);
+        let historical = Context {
+            recurrence_count: 2,
+            ..Context::default()
+        };
+        assert_eq!(calculate(Urgency::Medium, false, &historical).total, 65);
+        assert_eq!(calculate(Urgency::Medium, true, &historical).total, 75);
+    }
+
+    #[test]
     fn boundaries() {
         for (age, expected) in [(3.0, 0), (3.01, 10), (7.0, 10), (7.01, 20)] {
             assert_eq!(

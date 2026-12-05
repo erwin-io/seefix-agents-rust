@@ -259,3 +259,53 @@ async fn procurement_preview_and_monitor_transactions() {
         .unwrap();
     assert_eq!(notifications, 1);
 }
+
+#[tokio::test]
+#[ignore = "requires the disposable local PostgreSQL test database"]
+async fn recurrence_counts_only_resolved_prior_incidents_not_active_duplicates() {
+    let raw_url = std::env::var("SEEFIX_WORKFLOW_TEST_DATABASE_URL")
+        .expect("set SEEFIX_WORKFLOW_TEST_DATABASE_URL to the disposable test database");
+    let url = url::Url::parse(&raw_url).unwrap();
+    assert!(matches!(url.host_str(), Some("127.0.0.1" | "localhost")));
+    assert_eq!(url.path(), "/seefix_workflow_test");
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&raw_url)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::raw_sql(r#"
+        CREATE TEMP TABLE "Reports" (
+            "Id" uuid PRIMARY KEY, "AgentStatus" text, "ScopeDecision" text,
+            "FinalCategory" text, "AiCategory" text, "CreatedAt" timestamptz,
+            "ResolvedAt" timestamptz, "Status" text, "Building" text,
+            "RoomOrArea" text, "Floor" text
+        ) ON COMMIT DROP;
+        INSERT INTO "Reports" VALUES
+        ('00000000-0000-0000-0000-000000000001','COMPLETED','Facility Issue',NULL,'Structural and Surface Damage','2026-01-01','2026-01-02','RESOLVED','Campus','Stairs','1'),
+        ('00000000-0000-0000-0000-000000000002','COMPLETED','Facility Issue',NULL,'Structural and Surface Damage','2026-01-03',NULL,'PENDING_REVIEW','Campus','Stairs','1'),
+        ('00000000-0000-0000-0000-000000000003','COMPLETED','Facility Issue',NULL,'Structural and Surface Damage','2026-01-04',NULL,'DUPLICATE','Campus','Stairs','1'),
+        ('00000000-0000-0000-0000-000000000004','COMPLETED','Facility Issue',NULL,'Structural and Surface Damage','2026-01-05','2026-01-20','RESOLVED','Campus','Stairs','1'),
+        ('00000000-0000-0000-0000-000000000005','COMPLETED','Facility Issue',NULL,'Structural and Surface Damage','2026-01-01','2026-01-02','RESOLVED','Campus','Other Room','1'),
+        ('00000000-0000-0000-0000-000000000006','COMPLETED','Facility Issue','Plumbing and Water Damage','Structural and Surface Damage','2026-01-01','2026-01-02','RESOLVED','Campus','Stairs','1'),
+        ('00000000-0000-0000-0000-000000000007','COMPLETED','Facility Issue',NULL,'Structural and Surface Damage','2026-01-01',NULL,'CANCELLED','Campus','Stairs','1');
+    "#).execute(&mut *tx).await.unwrap();
+    let query = include_str!("../sql/report_recurrence.sql")
+        .replace("\"dbo\".\"Reports\"", "pg_temp.\"Reports\"");
+    let created = chrono::DateTime::parse_from_rfc3339("2026-01-10T00:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let count: i32 = sqlx::query_scalar(&query)
+        .bind(uuid::Uuid::nil())
+        .bind("Structural and Surface Damage")
+        .bind(created)
+        .bind(365_i32)
+        .bind("Campus")
+        .bind("Stairs")
+        .bind("1")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    tx.rollback().await.unwrap();
+}

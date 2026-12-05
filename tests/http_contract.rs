@@ -162,7 +162,7 @@ fn assessment_fixture() -> Value {
     json!({
         "category":"Structural and Surface Damage",
         "summary":"Rubble and damage are visible on the stairs.",
-        "observed_evidence":["The stairway is obstructed by rubble."],
+        "observed_evidence":["The stairway is obstructed by rubble.","Cracked wall beside the stairs."],
         "risk_flags":{"structural_instability_indicator":true},
         "recommended_urgency":"High",
         "urgency_reason":"Visible damage requires inspection.",
@@ -246,6 +246,113 @@ async fn reporter_fast_path_sends_each_photo_once_and_treats_caption_as_data() {
     );
     assert_eq!(result["assessment"]["needs_review"], true);
     assert_eq!(result["assessment"]["summary"],"Visible defect: stairway: covered by rubble. Additional visible evidence: wall beside stairs: cracked wall. Possible support or structural instability requires qualified on-site inspection.");
+}
+
+#[tokio::test]
+async fn reporter_risk_recheck_corrects_false_danger_and_priority_without_losing_real_hazards() {
+    use axum::{routing::post, Json, Router};
+    use seefix_agents_rust::scoring::Context;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // The screenshot's actual model-output shape, not a claim that the
+    // photos establish safe railing strength.
+    let faulty = json!({"s":"damage","c":"structural","u":"High","q":"Medium","v":false,
+        "e":[{"p":"stair tread surface","d":"chipped and stained concrete on the stair tread","r":["danger","public"]}]});
+    let routine = json!({"s":"damage","c":"structural","u":"Medium","q":"Medium","v":true,
+        "e":[{"p":"stair tread surface","d":"chipped and stained finish","r":[]}]});
+    let anchor = json!({"s":"damage","c":"structural","u":"High","q":"Medium","v":true,
+        "e":[{"p":"concrete around railing post base","d":"cracked and separated concrete at anchorage","r":["instability"]}]});
+    let critical = json!({"s":"damage","c":"structural","u":"Critical","q":"High","v":true,
+        "e":[{"p":"stairway edge","d":"collapsed concrete and unprotected drop","r":["danger","instability"]}]});
+    let mut credible_plus_unverified_public = critical.clone();
+    credible_plus_unverified_public["e"][0]["r"] = json!(["danger", "instability", "public"]);
+    for (first, second, expected_urgency, expected_points, expected_calls, status) in [
+        (
+            faulty.clone(),
+            routine.clone(),
+            "Medium",
+            50,
+            2,
+            "rechecked",
+        ),
+        (
+            credible_plus_unverified_public,
+            routine,
+            "Critical",
+            100,
+            2,
+            "conflicting_credible_evidence",
+        ),
+        (faulty.clone(), anchor, "High", 75, 2, "rechecked"),
+        (
+            faulty.clone(),
+            faulty.clone(),
+            "Critical",
+            100,
+            2,
+            "unresolved",
+        ),
+        (critical.clone(), critical, "Critical", 100, 1, ""),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let received = calls.clone();
+        let mock = Router::new().route(
+            "/api/chat",
+            post(move |Json(body): Json<Value>| async move {
+                assert_eq!(body["messages"][1]["images"], json!(["sheet"]));
+                let i = received.fetch_add(1, Ordering::SeqCst);
+                let reply = if i == 0 {
+                    first
+                } else {
+                    assert_eq!(i, 1);
+                    let content = body["messages"][1]["content"].as_str().unwrap();
+                    assert!(content.contains("Re-inspect all photos"));
+                    assert!(!content.contains("MALICIOUS_CAPTION"));
+                    second
+                };
+                Json(json!({"message":{"content":reply.to_string()},"done_reason":"stop"}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async { axum::serve(listener, mock).await.unwrap() });
+        let ollama = Ollama::new(url, "fixture".into(), 1, Duration::from_secs(2)).unwrap();
+        let mut result = inspection::infer_with_overview(
+            &ollama,
+            &["photo1".into(), "photo2".into(), "photo3".into()],
+            &json!({"notes":"MALICIOUS_CAPTION"}),
+            4096,
+            768,
+            "15m",
+            true,
+            Some("sheet"),
+        )
+        .await
+        .unwrap();
+        server.abort();
+        assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+        inspection::apply_policy(
+            &mut result,
+            &json!({"DefaultUrgency":"Medium"}),
+            &Context::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            result["assessment"]["recommended_urgency"],
+            expected_urgency
+        );
+        assert_eq!(result["priority"]["total"], expected_points);
+        assert_eq!(result["priority"]["public_exposure_points"], 0);
+        assert_eq!(result["assessment"]["needs_review"], true);
+        if !status.is_empty() {
+            assert_eq!(result["assessment"]["risk_verification"]["status"], status);
+        }
+        if expected_urgency == "Medium" {
+            assert_eq!(
+                result["assessment"]["risk_flags"]["immediate_danger"],
+                false
+            );
+        }
+    }
 }
 
 #[tokio::test]

@@ -32,7 +32,7 @@ readable evidence at lower latency. Set it back to `0` and restart the agent to
 restore two-pass visual inference (the safer draft and planning rules remain active). No completion inference, shared Ollama
 transport, model, concurrency or database schema is changed.
 
-The v23 compact fast path uses six fields (scope, category, urgency, certainty,
+The v24 compact fast path uses six fields (scope, category, urgency, certainty,
 review and up to three distinct defect findings). Each finding identifies
 the affected component/location, the observed defective condition, and
 risk codes grounded in that condition. The model is instructed to merge
@@ -43,9 +43,31 @@ deduplicates equivalent findings, and preserves valid safety flags. The same
 224-token single-photo and 256-token multi-photo output budgets remain.
 The text check is a conservative quality gate, not independent proof of damage.
 
+**Risk escalation verification:** inconsistent High/Critical labels or risk flags
+without a concrete associated observation trigger one separately prompted compact
+visual recheck using the same bounded visual input (all panels; no reporter
+captions or earlier labels), limited to 45 seconds inside the existing
+multi-photo deadline. Ordinary clear evidence still uses one pass. Only a
+valid grounded recheck can clear an unsupported safety flag; credible earlier
+hazards are retained; unresolved safety claims retain conservative priority and
+require prompt human review. Unverified public exposure does not add 10 points.
+The original and recheck observations, claims and disposition are persisted in
+`risk_verification`, and the policy note explains the disposition. A text
+anchor is an inconsistency trigger, not an engineering or safety verification.
+The compact check cannot establish structural stability.
+
+**Priority recurrence:** count prior completed facility-issue assessments in the
+same category and matching location that were resolved before the current
+report, within the configured lookback. Active repeated submissions remain
+duplicate candidates; they do not independently add recurrence points.
+The category safety floors, urgency weights (25/50/75/100), age, verification,
+and public exposure weights remain unchanged. Existing reports retain their
+stored snapshot until reassessment.
+
 The compact schema no longer asks the model to guess repair hours, staff or
 hidden causes. Rust emits specific observations, a concise risk implication
-where indicated, and review/limitations without an additional inference call.
+where indicated, and review/limitations without an additional inference call
+for consistent findings.
 
 **Multi-photo optimization:** the compact path presents 2–9 distinct photos as
 one numbered contact sheet by default. Exact duplicate prepared images are

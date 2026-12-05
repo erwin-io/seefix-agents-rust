@@ -217,15 +217,16 @@ impl EngineState {
             .with_timezone(&chrono::Utc);
             let room = bundle["RoomOrArea"].as_str();
             let floor = bundle["Floor"].as_str();
-            recurrence = sqlx::query_scalar(
-                r#"SELECT COUNT(*)::integer FROM "dbo"."Reports" r
-                   WHERE r."Id"<>$1 AND r."AgentStatus"='COMPLETED' AND r."ScopeDecision"='Facility Issue'
-                     AND COALESCE(r."FinalCategory",r."AiCategory")=$2 AND r."CreatedAt">=$3::timestamptz-make_interval(days=>$4)
-                     AND r."CreatedAt"<$3 AND r."Status"<>'CANCELLED' AND lower(r."Building")=lower($5)
-                     AND (NULLIF($6,'') IS NULL OR (lower(r."RoomOrArea")=lower($6)
-                        AND (NULLIF($7,'') IS NULL OR lower(COALESCE(r."Floor",''))=lower($7))))"#,
-            ).bind(id).bind(category).bind(created).bind(settings[2]).bind(building).bind(room).bind(floor)
-                .fetch_one(&self.db).await?;
+            recurrence = sqlx::query_scalar(include_str!("../sql/report_recurrence.sql"))
+                .bind(id)
+                .bind(category)
+                .bind(created)
+                .bind(settings[2])
+                .bind(building)
+                .bind(room)
+                .bind(floor)
+                .fetch_one(&self.db)
+                .await?;
             let since = created
                 .checked_sub_signed(chrono::TimeDelta::days(settings[3].into()))
                 .ok_or("Duplicate lookback exceeds the supported date range.")?;
