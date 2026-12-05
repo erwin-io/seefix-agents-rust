@@ -14,8 +14,10 @@ const RECHECK: &str = include_str!("../sql/inspection_recheck.txt");
 const COMBINED: &str = include_str!("../sql/inspection_combined.txt");
 const MULTIPLE_PHOTOS: &str = "Assess every attached photo together; the first is the primary view. A visible issue in any photo can establish a maintenance issue. Classify the most safety-relevant issue, retain all relevant risk flags, and use photo numbers when useful. Clean or unrelated photos cannot negate a visible hazard.";
 pub const VERSION: &str = "facility-inspection-v18-shared-prompt-evidence-summary";
-pub const SINGLE_PASS_VERSION: &str = "facility-inspection-v19-guarded-single-pass";
+pub const SINGLE_PASS_VERSION: &str = "facility-inspection-v20-compact-visual-evidence";
 const DISPLAY_SUMMARY_MAX_CHARS: usize = 420;
+const COMPACT_OUTPUT_TOKENS: u32 = 224;
+const COMPACT_MULTI_PHOTO_TOKENS: u32 = 256;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -261,93 +263,194 @@ fn floor(category: &str) -> Option<Urgency> {
     }
 }
 
-// Build from the established schemas so scope, categories and estimates cannot
-// silently diverge. Require explicit risk flags for the experimental fast path.
-fn combined_schema() -> crate::report_engine::Result<Value> {
-    let scope: Value = serde_json::from_str(include_str!("../sql/inspection_scope_schema.json"))?;
-    let mut assessment: Value =
-        serde_json::from_str(include_str!("../sql/inspection_schema.json"))?;
-    let mut definitions = assessment
-        .as_object_mut()
-        .and_then(|object| object.remove("$defs"))
-        .ok_or("Missing assessment schema definitions")?;
-    let risks = definitions["RiskFlags"]["properties"]
-        .as_object()
-        .ok_or("Missing risk flag schema")?
-        .keys()
-        .cloned()
-        .collect::<Vec<_>>();
-    definitions["RiskFlags"]["required"] = json!(risks);
-    Ok(json!({
+// A short flat schema avoids asking the 2B model to generate nested scope,
+// duplicate prose, and seven verbose boolean keys. Rust expands all existing
+// fields deterministically; the actual photo remains the source of evidence.
+fn compact_schema() -> Value {
+    json!({
         "type":"object","additionalProperties":false,
         "properties":{
-            "scope":scope,
-            "assessment":{"anyOf":[assessment,{"type":"null"}]}
+            "s":{"type":"string","enum":["damage","blocked","other","normal","unrelated","unclear"]},
+            "c":{"type":"string","enum":["electrical","structural","water","access","fixtures","sanitation","grounds","uncertain","none"]},
+            "u":{"type":"string","enum":["Low","Medium","High","Critical"]},
+            "q":{"type":"string","enum":["Low","Medium","High"]},
+            "v":{"type":"boolean"},
+            "r":{"type":"array","items":{"type":"string","enum":["danger","electrical","fire","instability","flood","blocked","public"]},"maxItems":7},
+            "t":{"type":"string","maxLength":60},
+            "e":{"type":"array","items":{"type":"string","maxLength":100},"minItems":1,"maxItems":3},
+            "h":{"type":"array","items":{"type":"number","minimum":0,"maximum":1440},"minItems":2,"maxItems":2}
         },
-        "required":["scope","assessment"],
-        "$defs":definitions
-    }))
+        "required":["s","c","u","q","v","r","t","e","h"]
+    })
 }
 
-struct CombinedCandidate {
+fn compact_category(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "electrical" => "Electrical and Fire Safety",
+        "structural" => "Structural and Surface Damage",
+        "water" => "Plumbing and Water Damage",
+        "access" => "Access and Safety Hazards",
+        "fixtures" => "Building Fixtures and Equipment",
+        "sanitation" => "Sanitation and Environmental",
+        "grounds" => "Roads, Walkways and Grounds",
+        "uncertain" => "Other or Uncertain",
+        _ => return None,
+    })
+}
+
+fn compact_flags(value: &Value) -> Option<Flags> {
+    let list = value.as_array()?;
+    if list.len() > 7 {
+        return None;
+    }
+    let mut flags = Flags::default();
+    for risk in list {
+        match risk.as_str()? {
+            "danger" => flags.immediate_danger = true,
+            "electrical" => flags.electrical_exposure = true,
+            "fire" => flags.fire_or_smoke_indicator = true,
+            "instability" => flags.structural_instability_indicator = true,
+            "flood" => flags.active_flooding = true,
+            "blocked" => flags.blocked_access_or_exit = true,
+            "public" => flags.public_access_exposure = true,
+            _ => return None,
+        }
+    }
+    Some(flags)
+}
+
+fn observation(value: &Value) -> Option<String> {
+    let text = value
+        .as_str()?
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !within(&text, 5, 100) || text.ends_with("...") || text.ends_with('…') {
+        return None;
+    }
+    let text = text.trim_end_matches(['.', ',', ';', ':', '!', '?']).trim();
+    if text.is_empty()
+        || matches!(
+            text.split_whitespace()
+                .next_back()?
+                .to_ascii_lowercase()
+                .as_str(),
+            "a" | "an"
+                | "the"
+                | "and"
+                | "or"
+                | "of"
+                | "with"
+                | "to"
+                | "in"
+                | "on"
+                | "for"
+                | "is"
+                | "are"
+                | "be"
+                | "that"
+                | "which"
+                | "from"
+        )
+    {
+        return None;
+    }
+    Some(text.to_owned())
+}
+
+struct CompactCandidate {
     scope: ScopeEvidence,
     assessment: Option<Assessment>,
+    prior_flags: Option<Flags>,
+    scope_confident: bool,
 }
 
-fn combined_candidate(response: &Value) -> Option<CombinedCandidate> {
-    // A truncated or repaired response must never qualify for the fast path.
+fn compact_candidate(response: &Value) -> std::result::Result<CompactCandidate, &'static str> {
+    // Truncation or invalid JSON must never be promoted into a valid report.
     if response["done_reason"] == "length" {
-        return None;
+        return Err("output_token_limit");
     }
-    let raw = response["message"]["content"].as_str()?;
-    let value: Value = serde_json::from_str(raw).ok()?;
-    let object = value.as_object()?;
-    if object.len() != 2 || !object.contains_key("scope") || !object.contains_key("assessment") {
-        return None;
+    let raw = response["message"]["content"]
+        .as_str()
+        .ok_or("missing_content")?;
+    let value: Value = serde_json::from_str(raw).map_err(|_| "invalid_json")?;
+    let obj = value.as_object().ok_or("invalid_shape")?;
+    // Only a positive visual scope with bounded independent observations can
+    // skip screening. All negative/unclear scopes still get the old recheck.
+    let s = value["s"].as_str().ok_or("missing_scope")?;
+    if !matches!(s, "damage" | "blocked" | "other") {
+        return Err("non_positive_scope");
     }
-    let scope: ScopeEvidence = serde_json::from_value(value["scope"].clone()).ok()?;
-    if !scope.valid() {
-        return None;
-    }
+    let confidence = value["q"]
+        .as_str()
+        .filter(|q| matches!(*q, "Low" | "Medium" | "High"))
+        .ok_or("invalid_certainty")?;
+    let entries = value["e"]
+        .as_array()
+        .filter(|e| (1..=3).contains(&e.len()))
+        .ok_or("invalid_evidence")?;
+    let evidence: Vec<String> = entries
+        .iter()
+        .map(observation)
+        .collect::<Option<_>>()
+        .ok_or("incomplete_evidence")?;
+    let subject = value["t"]
+        .as_str()
+        .map(str::trim)
+        .filter(|t| within(t, 1, 60))
+        .ok_or("invalid_subject")?;
+    let prior_flags = compact_flags(&value["r"]);
+    let scope = ScopeEvidence {
+        detected_subjects: vec![subject.to_owned()],
+        facility_visible: true,
+        image_usable: true,
+        visible_damage: s == "damage",
+        blocked_access: s == "blocked"
+            || prior_flags
+                .as_ref()
+                .is_some_and(|f| f.blocked_access_or_exit),
+        other_maintenance_issue: s == "other",
+        scope_reason: format!("Visible evidence: {}.", evidence[0]),
+    };
+    let scope_confident = confidence != "Low";
     let assessment = (|| {
-        let flags = value["assessment"]["risk_flags"].as_object()?;
-        let required = [
-            "immediate_danger",
-            "electrical_exposure",
-            "fire_or_smoke_indicator",
-            "structural_instability_indicator",
-            "active_flooding",
-            "blocked_access_or_exit",
-            "public_access_exposure",
-        ];
-        if flags.len() != required.len()
-            || required
-                .iter()
-                .any(|key| !flags.get(*key).is_some_and(Value::is_boolean))
-        {
+        // Unknown fields, missing risk list, unsupported category or invalid
+        // preliminary repair range require the existing detailed visual pass.
+        let fields = ["s", "c", "u", "q", "v", "r", "t", "e", "h"];
+        if obj.len() != fields.len() || fields.iter().any(|key| !obj.contains_key(*key)) {
             return None;
         }
-        let a: Assessment = serde_json::from_value(value["assessment"].clone()).ok()?;
-        (a.fully_valid()
-            && a.observed_evidence
-                .iter()
-                .all(|item| within(item.trim(), 1, 240)))
-        .then_some(a)
+        let category = compact_category(value["c"].as_str()?)?;
+        let urgency = serde_json::from_value::<Urgency>(value["u"].clone()).ok()?;
+        let review = value["v"].as_bool()?;
+        let flags = compact_flags(&value["r"])?;
+        let hours = value["h"].as_array()?;
+        if hours.len() != 2 {
+            return None;
+        }
+        let summary = format!("Visible evidence: {}.", evidence[0]);
+        let a = Assessment {
+            category: category.to_owned(),
+            summary,
+            observed_evidence: evidence.iter().map(|e| format!("{e}.")).collect(),
+            possible_causes: vec![],
+            risk_flags: flags,
+            recommended_urgency: urgency,
+            urgency_reason: format!("Preliminary {:?} urgency based on visible damage and hazards; maintenance review is required.", urgency),
+            estimated_min_hours: hours[0].as_f64()?,
+            estimated_max_hours: hours[1].as_f64()?,
+            analysis_certainty: confidence.to_owned(),
+            needs_review: review || category == "Other or Uncertain",
+            limitation: Some("Photo-based preliminary assessment only; verify hidden conditions and repair requirements on site.".to_owned()),
+        };
+        (a.fully_valid() && category != "Other or Uncertain").then_some(a)
     })();
-    Some(CombinedCandidate { scope, assessment })
-}
-
-impl CombinedCandidate {
-    fn eligible(&self) -> bool {
-        self.scope.decision() == "Facility Issue"
-            && self.scope.facility_visible
-            && self.scope.image_usable
-            && self.assessment.as_ref().is_some_and(|a| {
-                matches!(a.analysis_certainty.as_str(), "Medium" | "High")
-                    && a.category != "Other or Uncertain"
-                    && readable_summary(&a.summary, &a.category) == a.summary.trim()
-            })
-    }
+    Ok(CompactCandidate {
+        scope,
+        assessment,
+        prior_flags,
+        scope_confident,
+    })
 }
 
 impl Flags {
@@ -405,29 +508,61 @@ pub async fn infer_with_mode(
     };
     let mut candidate = None;
     if single_pass {
+        let mut compact_messages = messages(COMBINED, true);
+        compact_messages[0]["content"] = json!("You are a preliminary facility photo inspector. Use only visible evidence, not unverified metadata. Never certify safety or completion. Return concise JSON only.");
+        let budget = if images.len() > 1 {
+            COMPACT_MULTI_PHOTO_TOKENS
+        } else {
+            COMPACT_OUTPUT_TOKENS
+        };
         let response = ollama
             .chat(
-                messages(COMBINED, true),
-                combined_schema()?,
+                compact_messages,
+                compact_schema(),
                 context,
-                tokens,
+                tokens.min(budget),
                 keep_alive,
             )
             .await;
         match response {
-            Ok(response) => candidate = combined_candidate(&response),
-            Err(_) => eprintln!(
-                "SEEFIX reporter single-pass request failed; using legacy visual screening"
-            ),
+            Ok(response) => match compact_candidate(&response) {
+                Ok(parsed) if parsed.scope_confident && parsed.assessment.is_some() => {
+                    eprintln!("SEEFIX reporter inference_path=single_pass compact=true");
+                    return Ok(assemble(parsed.scope, parsed.assessment));
+                }
+                Ok(parsed) => {
+                    eprintln!(
+                        "SEEFIX reporter compact_recheck_reason={}",
+                        if parsed.scope_confident {
+                            "detail_incomplete"
+                        } else {
+                            "low_certainty"
+                        }
+                    );
+                    candidate = Some(parsed);
+                }
+                Err(reason) => eprintln!("SEEFIX reporter compact_recheck_reason={reason}"),
+            },
+            Err(_) => eprintln!("SEEFIX reporter compact_recheck_reason=request_failed"),
         }
-        if candidate.as_ref().is_some_and(CombinedCandidate::eligible) {
-            let CombinedCandidate { scope, assessment } = candidate.take().unwrap();
-            eprintln!("SEEFIX reporter inference_path=single_pass");
-            return Ok(assemble(scope, assessment));
-        }
-        eprintln!("SEEFIX reporter inference_path=legacy_recheck");
     }
-    let mut scope = ollama
+    // If the compact request already established positive, high/medium
+    // confidence visual scope, do not spend another request screening it.
+    // Recheck detailed fields on the actual photos instead.
+    let reuse_scope = candidate.as_ref().is_some_and(|c| c.scope_confident);
+    let mut earlier_flags = None;
+    let mut disagreement = false;
+    let mut scope = if reuse_scope {
+        let prior = candidate.take().unwrap();
+        earlier_flags = prior.prior_flags;
+        disagreement = true;
+        eprintln!("SEEFIX reporter inference_path=detail_recheck scope_reused=true");
+        prior.scope
+    } else {
+        if single_pass {
+            eprintln!("SEEFIX reporter inference_path=legacy_recheck");
+        }
+        ollama
         .structured_chat(
             ChatRequest {
                 messages: messages(SCOPE, true),
@@ -439,16 +574,15 @@ pub async fn infer_with_mode(
             validate_scope,
             |_| Some(messages(&format!("{SCOPE}\nPrevious output was incomplete; re-examine the photos and fill every field."), false)),
         )
-        .await?;
+        .await?
+    };
     // A positive scope observed on the first pass cannot be silently erased
     // by a conflicting negative recheck. Obtain a detailed visual assessment
     // and require human review if the two passes disagree.
-    let mut disagreement = false;
-    let mut earlier_flags = None;
     if let Some(earlier) = candidate {
         if earlier.scope.decision() == "Facility Issue" {
             disagreement = true;
-            earlier_flags = earlier.assessment.map(|a| a.risk_flags);
+            earlier_flags = earlier.prior_flags;
             if scope.decision() != "Facility Issue" {
                 scope = earlier.scope;
             } else {
