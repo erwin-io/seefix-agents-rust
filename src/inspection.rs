@@ -15,6 +15,7 @@ const COMBINED: &str = include_str!("../sql/inspection_combined.txt");
 const MULTIPLE_PHOTOS: &str = "Assess every attached photo together; the first is the primary view. A visible issue in any photo can establish a maintenance issue. Classify the most safety-relevant issue, retain all relevant risk flags, and use photo numbers when useful. Clean or unrelated photos cannot negate a visible hazard.";
 pub const VERSION: &str = "facility-inspection-v18-shared-prompt-evidence-summary";
 pub const SINGLE_PASS_VERSION: &str = "facility-inspection-v20-compact-visual-evidence";
+pub const CONTACT_SHEET_VERSION: &str = "facility-inspection-v21-numbered-contact-sheet";
 const DISPLAY_SUMMARY_MAX_CHARS: usize = 420;
 const COMPACT_OUTPUT_TOKENS: u32 = 224;
 const COMPACT_MULTI_PHOTO_TOKENS: u32 = 256;
@@ -487,6 +488,34 @@ pub async fn infer_with_mode(
     keep_alive: &str,
     single_pass: bool,
 ) -> crate::report_engine::Result<Value> {
+    infer_with_overview(
+        ollama,
+        images,
+        metadata,
+        context,
+        tokens,
+        keep_alive,
+        single_pass,
+        None,
+    )
+    .await
+}
+
+/// For multi-photo reports, an optional contact sheet provides every prepared
+/// photo in one visual input. Uncertain/non-positive results still use the
+/// original distinct images for verification.
+#[allow(clippy::too_many_arguments)]
+pub async fn infer_with_overview(
+    ollama: &Ollama,
+    images: &[String],
+    metadata: &Value,
+    context: u32,
+    tokens: u32,
+    keep_alive: &str,
+    single_pass: bool,
+    overview: Option<&str>,
+) -> crate::report_engine::Result<Value> {
+    let overview = overview.filter(|_| single_pass && images.len() > 1);
     let messages = |prompt: &str, include_metadata: bool| {
         let mut content = if images.len() > 1 {
             format!("{MULTIPLE_PHOTOS}\n\n{prompt}")
@@ -506,9 +535,20 @@ pub async fn infer_with_mode(
             {"role":"user","content":content,"images":images}
         ])
     };
+    let overview_messages = |prompt: &str, include_metadata: bool| {
+        let mut payload = messages(prompt, include_metadata);
+        if let Some(sheet) = overview {
+            let content = payload[1]["content"].as_str().unwrap_or_default();
+            payload[1]["content"] = json!(format!(
+                "The one attached image is a numbered contact sheet of {} distinct original photos, not a continuous scene. Inspect every numbered panel; a visible hazard in any panel counts. Panel labels and padding are not evidence. Captions may refer to original submission order, so do not assume a caption matches a panel. If small details are unclear, use Low certainty.\n\n{content}", images.len()
+            ));
+            payload[1]["images"] = json!([sheet]);
+        }
+        payload
+    };
     let mut candidate = None;
     if single_pass {
-        let mut compact_messages = messages(COMBINED, true);
+        let mut compact_messages = overview_messages(COMBINED, true);
         compact_messages[0]["content"] = json!("You are a preliminary facility photo inspector. Use only visible evidence, not unverified metadata. Never certify safety or completion. Return concise JSON only.");
         let budget = if images.len() > 1 {
             COMPACT_MULTI_PHOTO_TOKENS
@@ -525,30 +565,38 @@ pub async fn infer_with_mode(
             )
             .await;
         match response {
-            Ok(response) => match compact_candidate(&response) {
-                Ok(parsed) if parsed.scope_confident && parsed.assessment.is_some() => {
-                    eprintln!("SEEFIX reporter inference_path=single_pass compact=true");
-                    return Ok(assemble(parsed.scope, parsed.assessment));
+            Ok(response) => {
+                match compact_candidate(&response) {
+                    Ok(parsed) if parsed.scope_confident && parsed.assessment.is_some() => {
+                        eprintln!("SEEFIX reporter inference_path=single_pass compact=true contact_sheet={}", overview.is_some());
+                        return Ok(assemble_overview(
+                            parsed.scope,
+                            parsed.assessment,
+                            overview.is_some(),
+                        ));
+                    }
+                    Ok(parsed) => {
+                        eprintln!(
+                            "SEEFIX reporter compact_recheck_reason={}",
+                            if parsed.scope_confident {
+                                "detail_incomplete"
+                            } else {
+                                "low_certainty"
+                            }
+                        );
+                        candidate = Some(parsed);
+                    }
+                    Err(reason) => eprintln!("SEEFIX reporter compact_recheck_reason={reason}"),
                 }
-                Ok(parsed) => {
-                    eprintln!(
-                        "SEEFIX reporter compact_recheck_reason={}",
-                        if parsed.scope_confident {
-                            "detail_incomplete"
-                        } else {
-                            "low_certainty"
-                        }
-                    );
-                    candidate = Some(parsed);
-                }
-                Err(reason) => eprintln!("SEEFIX reporter compact_recheck_reason={reason}"),
-            },
-            Err(_) => eprintln!("SEEFIX reporter compact_recheck_reason=request_failed"),
+            }
+            Err(error) => {
+                eprintln!("SEEFIX reporter compact_recheck_reason=request_failed error={error}")
+            }
         }
     }
     // If the compact request already established positive, high/medium
     // confidence visual scope, do not spend another request screening it.
-    // Recheck detailed fields on the actual photos instead.
+    // Recheck detailed fields on the same visual input instead.
     let reuse_scope = candidate.as_ref().is_some_and(|c| c.scope_confident);
     let mut earlier_flags = None;
     let mut disagreement = false;
@@ -556,7 +604,10 @@ pub async fn infer_with_mode(
         let prior = candidate.take().unwrap();
         earlier_flags = prior.prior_flags;
         disagreement = true;
-        eprintln!("SEEFIX reporter inference_path=detail_recheck scope_reused=true");
+        eprintln!(
+            "SEEFIX reporter inference_path=detail_recheck scope_reused=true contact_sheet={}",
+            overview.is_some()
+        );
         prior.scope
     } else {
         if single_pass {
@@ -597,14 +648,24 @@ pub async fn infer_with_mode(
         let mut result = ollama
             .structured_chat(
                 ChatRequest {
-                    messages: messages(USER, true),
+                    messages: if reuse_scope {
+                        overview_messages(USER, true)
+                    } else {
+                        messages(USER, true)
+                    },
                     schema: serde_json::from_str(include_str!("../sql/inspection_schema.json"))?,
                     context,
                     tokens,
                     keep_alive,
                 },
                 validate_assessment,
-                |_| Some(messages(RECHECK, false)),
+                |_| {
+                    Some(if reuse_scope {
+                        overview_messages(RECHECK, false)
+                    } else {
+                        messages(RECHECK, false)
+                    })
+                },
             )
             .await?;
         if let Some(flags) = earlier_flags {
@@ -617,7 +678,31 @@ pub async fn infer_with_mode(
     } else {
         None
     };
-    Ok(assemble(scope, detailed))
+    Ok(assemble_overview(
+        scope,
+        detailed,
+        reuse_scope && overview.is_some(),
+    ))
+}
+
+fn assemble_overview(
+    scope: ScopeEvidence,
+    mut detailed: Option<Assessment>,
+    used_overview: bool,
+) -> Value {
+    if used_overview {
+        if let Some(a) = detailed.as_mut() {
+            a.needs_review = true;
+        }
+    }
+    let mut result = assemble(scope, detailed);
+    if used_overview {
+        result["visual_input_mode"] = json!("contact_sheet");
+        if let Some(limitations) = result["assessment"]["limitations"].as_array_mut() {
+            limitations.push(json!("All distinct photos were presented together at reduced panel resolution; small or obscured defects require review of the original photos."));
+        }
+    }
+    result
 }
 
 fn assemble(scope: ScopeEvidence, mut detailed: Option<Assessment>) -> Value {

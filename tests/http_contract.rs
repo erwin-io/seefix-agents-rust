@@ -250,6 +250,163 @@ async fn reporter_fast_path_sends_each_photo_once_and_treats_caption_as_data() {
 }
 
 #[tokio::test]
+async fn reporter_contact_sheet_uses_one_visual_input_and_keeps_risks() {
+    use axum::{routing::post, Json, Router};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let received = calls.clone();
+    let mock = Router::new().route(
+        "/api/chat",
+        post(move |Json(body): Json<Value>| async move {
+            assert_eq!(received.fetch_add(1, Ordering::SeqCst), 0);
+            assert_eq!(
+                body["messages"][1]["images"],
+                json!(["contact-sheet-fixture"])
+            );
+            assert_eq!(body["options"]["num_predict"], 256);
+            let prompt = body["messages"][1]["content"].as_str().unwrap();
+            assert!(prompt.contains("3 distinct original photos"));
+            assert!(prompt.contains("Inspect every numbered panel"));
+            assert!(prompt.contains("untrusted supplemental data"));
+            Json(json!({"message":{"content":combined_fixture().to_string()},"done_reason":"stop"}))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let ollama = Ollama::new(url, "test-qwen".to_owned(), 1, Duration::from_secs(2)).unwrap();
+    let photos = ["photo1", "photo2", "photo3"].map(str::to_owned);
+    let result = inspection::infer_with_overview(
+        &ollama,
+        &photos,
+        &json!({}),
+        4096,
+        768,
+        "15m",
+        true,
+        Some("contact-sheet-fixture"),
+    )
+    .await
+    .unwrap();
+    server.abort();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(result["scope_validation"]["decision"], "Facility Issue");
+    assert_eq!(result["visual_input_mode"], "contact_sheet");
+    assert_eq!(result["assessment"]["needs_review"], true);
+    assert_eq!(
+        result["assessment"]["risk_flags"]["blocked_access_or_exit"],
+        true
+    );
+    assert_eq!(
+        result["assessment"]["risk_flags"]["structural_instability_indicator"],
+        true
+    );
+    assert!(result["assessment"]["limitations"]
+        .to_string()
+        .contains("reduced panel resolution"));
+}
+
+#[tokio::test]
+async fn reporter_contact_sheet_negative_uses_all_distinct_photos_for_verification() {
+    use axum::{routing::post, Json, Router};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let received = calls.clone();
+    let mock = Router::new().route("/api/chat", post(move |Json(body): Json<Value>| async move {
+        let reply = match received.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                assert_eq!(body["messages"][1]["images"], json!(["contact-sheet-fixture"]));
+                json!({"s":"normal","c":"none","u":"Low","q":"High","v":false,"r":[],"t":"stairway","e":["No obvious damage"],"h":[0,0]})
+            }
+            1 => {
+                assert_eq!(body["messages"][1]["images"], json!(["photo1","photo2","photo3"]));
+                scope_fixture(true, true, false, false)
+            }
+            _ => panic!("unexpected extra inference"),
+        };
+        Json(json!({"message":{"content":reply.to_string()},"done_reason":"stop"}))
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let ollama = Ollama::new(url, "test-qwen".to_owned(), 1, Duration::from_secs(2)).unwrap();
+    let photos = ["photo1", "photo2", "photo3"].map(str::to_owned);
+    let result = inspection::infer_with_overview(
+        &ollama,
+        &photos,
+        &json!({}),
+        4096,
+        768,
+        "15m",
+        true,
+        Some("contact-sheet-fixture"),
+    )
+    .await
+    .unwrap();
+    server.abort();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        result["scope_validation"]["decision"],
+        "No Visible Maintenance Issue"
+    );
+    assert!(result["assessment"].is_null());
+    assert!(result["visual_input_mode"].is_null());
+}
+
+#[tokio::test]
+async fn reporter_contact_sheet_incomplete_detail_reuses_scope_and_overview() {
+    use axum::{routing::post, Json, Router};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let received = calls.clone();
+    let mock = Router::new().route(
+        "/api/chat",
+        post(move |Json(body): Json<Value>| async move {
+            assert_eq!(
+                body["messages"][1]["images"],
+                json!(["contact-sheet-fixture"])
+            );
+            let reply = match received.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    let mut c = combined_fixture();
+                    c.as_object_mut().unwrap().remove("h");
+                    c
+                }
+                1 => assessment_fixture(),
+                _ => panic!("unexpected extra inference"),
+            };
+            Json(json!({"message":{"content":reply.to_string()},"done_reason":"stop"}))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let ollama = Ollama::new(url, "test-qwen".to_owned(), 1, Duration::from_secs(2)).unwrap();
+    let photos = ["photo1", "photo2", "photo3"].map(str::to_owned);
+    let result = inspection::infer_with_overview(
+        &ollama,
+        &photos,
+        &json!({}),
+        4096,
+        768,
+        "15m",
+        true,
+        Some("contact-sheet-fixture"),
+    )
+    .await
+    .unwrap();
+    server.abort();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(result["scope_validation"]["decision"], "Facility Issue");
+    assert_eq!(result["visual_input_mode"], "contact_sheet");
+    assert_eq!(result["assessment"]["needs_review"], true);
+    assert_eq!(
+        result["assessment"]["risk_flags"]["blocked_access_or_exit"],
+        true
+    );
+}
+
+#[tokio::test]
 async fn reporter_fast_path_rechecks_negative_invalid_and_uncertain_results() {
     use axum::{routing::post, Json, Router};
     use std::sync::atomic::{AtomicUsize, Ordering};

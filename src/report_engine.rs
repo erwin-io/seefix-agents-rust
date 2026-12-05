@@ -5,7 +5,12 @@ use crate::{
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use sqlx::{PgPool, Postgres, Row, Transaction};
-use std::{collections::HashSet, error::Error, sync::Arc, time::Instant};
+use std::{
+    collections::HashSet,
+    error::Error,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use uuid::Uuid;
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -18,6 +23,9 @@ pub struct EngineState {
     pub tokens: u32,
     pub single_pass_enabled: bool,
     pub multi_photo_max_dimension: u32,
+    pub multi_photo_contact_sheet_enabled: bool,
+    pub contact_sheet_tile_dimension: u32,
+    pub multi_photo_deadline: Duration,
     pub keep_alive: String,
     pub thresholds: [i32; 4],
 }
@@ -71,13 +79,22 @@ impl EngineState {
         }
         let primary = &prepared[0];
         let images = distinct_evidence(&prepared);
+        let compact_multi = self.single_pass_enabled && images.len() > 1;
+        let overview = if compact_multi && self.multi_photo_contact_sheet_enabled {
+            contact_sheet(&prepared, self.contact_sheet_tile_dimension)?
+        } else {
+            None
+        };
+        if let Some((_, width, height)) = &overview {
+            eprintln!("SEEFIX report contact_sheet report_id={report} distinct_photos={} visual_images=1 width={width} height={height}", images.len());
+        }
         eprintln!(
             "SEEFIX report assessment report_id={report} image_count={} submitted_image_count={} image_max_dimension={} output_tokens={} bundle_ms={bundle_ms} preparation_ms={preparation_ms}",
             images.len(), photos.len(),
             prepared.iter().map(|photo| photo.processed_width.max(photo.processed_height)).max().unwrap_or_default(),
             self.tokens
         );
-        let mut result = inspection::infer_with_mode(
+        let infer = inspection::infer_with_overview(
             &self.ollama,
             &images,
             &metadata,
@@ -85,11 +102,30 @@ impl EngineState {
             self.tokens,
             &self.keep_alive,
             self.single_pass_enabled,
-        )
-        .await?;
+            overview.as_ref().map(|(sheet, _, _)| sheet.as_str()),
+        );
+        // Bound the entire multi-photo inference attempt, including any
+        // context expansion or corrective recheck, rather than giving each
+        // request a separate 180-second window.
+        let mut result = if compact_multi {
+            match tokio::time::timeout(self.multi_photo_deadline, infer).await {
+                Ok(outcome) => outcome?,
+                Err(_) => {
+                    eprintln!(
+                        "SEEFIX report multi_photo_deadline report_id={report} deadline_s={}",
+                        self.multi_photo_deadline.as_secs()
+                    );
+                    return Err("Multi-photo report inference exceeded the configured total deadline; no assessment was accepted.".into());
+                }
+            }
+        } else {
+            infer.await?
+        };
         result["provider"] = json!("ollama");
         result["model_id"] = json!(self.ollama.model);
-        result["prompt_version"] = json!(if self.single_pass_enabled {
+        result["prompt_version"] = json!(if result["visual_input_mode"] == "contact_sheet" {
+            inspection::CONTACT_SHEET_VERSION
+        } else if self.single_pass_enabled {
             inspection::SINGLE_PASS_VERSION
         } else {
             inspection::VERSION
@@ -370,9 +406,143 @@ fn distinct_evidence(prepared: &[PreparedImage]) -> Vec<String> {
         .collect()
 }
 
+/// Build a bounded contact sheet without cropping or omitting any distinct
+/// photo. Numbered panels and neutral padding distinguish separate views.
+fn contact_sheet(
+    prepared: &[PreparedImage],
+    tile_dimension: u32,
+) -> Result<Option<(String, u32, u32)>> {
+    use image::{
+        codecs::jpeg::JpegEncoder,
+        imageops::{self, FilterType},
+        Rgb, RgbImage,
+    };
+    let mut seen = HashSet::new();
+    let photos: Vec<_> = prepared
+        .iter()
+        .filter(|p| seen.insert(p.jpeg_bytes.as_slice()))
+        .collect();
+    let count = photos.len() as u32;
+    // The reporter supports up to five photos. Do not drop evidence if a
+    // different client submits more than our bounded overview layout.
+    if !(2..=9).contains(&count) {
+        return Ok(None);
+    }
+    let cols = match count {
+        2 | 3 => count,
+        4 => 2,
+        _ => 3,
+    };
+    let rows = count.div_ceil(cols);
+    let tile = tile_dimension.clamp(192, 384);
+    let header = 20;
+    let width = cols * tile;
+    let height = rows * (tile + header);
+    let mut sheet = RgbImage::from_pixel(width, height, Rgb([230, 230, 230]));
+    // Three-by-five digit glyphs, scaled for legibility, drawn outside photo content.
+    const DIGITS: [[u8; 5]; 10] = [
+        [7, 5, 5, 5, 7],
+        [2, 6, 2, 2, 7],
+        [7, 1, 7, 4, 7],
+        [7, 1, 7, 1, 7],
+        [5, 5, 7, 1, 1],
+        [7, 4, 7, 1, 7],
+        [7, 4, 7, 5, 7],
+        [7, 1, 2, 2, 2],
+        [7, 5, 7, 5, 7],
+        [7, 5, 7, 1, 7],
+    ];
+    for (index, photo) in photos.iter().enumerate() {
+        let x = index as u32 % cols * tile;
+        let y = index as u32 / cols * (tile + header);
+        for dy in 0..header {
+            for dx in 0..tile {
+                sheet.put_pixel(x + dx, y + dy, Rgb([30, 30, 30]));
+            }
+        }
+        for (row, bits) in DIGITS[index + 1].iter().enumerate() {
+            for col in 0..3 {
+                if bits & (1 << (2 - col)) != 0 {
+                    for dy in 0..3 {
+                        for dx in 0..3 {
+                            sheet.put_pixel(
+                                x + 7 + col * 3 + dx,
+                                y + 2 + row as u32 * 3 + dy,
+                                Rgb([255, 255, 255]),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let decoded =
+            image::load_from_memory_with_format(&photo.jpeg_bytes, image::ImageFormat::Jpeg)?
+                .into_rgb8();
+        let available = tile - 4;
+        let fitted = if decoded.width().max(decoded.height()) > available {
+            image::DynamicImage::ImageRgb8(decoded)
+                .resize(available, available, FilterType::Triangle)
+                .into_rgb8()
+        } else {
+            decoded
+        };
+        let left = x + (tile - fitted.width()) / 2;
+        let top = y + header + (tile - fitted.height()) / 2;
+        imageops::replace(&mut sheet, &fitted, i64::from(left), i64::from(top));
+    }
+    let mut bytes = Vec::new();
+    JpegEncoder::new_with_quality(&mut bytes, 85).encode_image(&sheet)?;
+    Ok(Some((STANDARD.encode(bytes), width, height)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbered_contact_sheet_preserves_every_distinct_panel() {
+        use image::{codecs::jpeg::JpegEncoder, Rgb, RgbImage};
+        let photo = |rgb: [u8; 3], width: u32, height: u32| {
+            let mut jpeg_bytes = Vec::new();
+            JpegEncoder::new_with_quality(&mut jpeg_bytes, 90)
+                .encode_image(&RgbImage::from_pixel(width, height, Rgb(rgb)))
+                .unwrap();
+            PreparedImage {
+                jpeg_bytes,
+                original_width: width,
+                original_height: height,
+                processed_width: width,
+                processed_height: height,
+            }
+        };
+        let red = || photo([220, 10, 10], 384, 192);
+        let prepared = [
+            red(),
+            photo([10, 220, 10], 192, 384),
+            red(),
+            photo([10, 10, 220], 384, 384),
+        ];
+        let (encoded, width, height) = contact_sheet(&prepared, 256).unwrap().unwrap();
+        assert_eq!((width, height), (768, 276));
+        let sheet = image::load_from_memory(&STANDARD.decode(encoded).unwrap())
+            .unwrap()
+            .to_rgb8();
+        assert_eq!(sheet.dimensions(), (width, height));
+        for (index, x) in [128, 384, 640].into_iter().enumerate() {
+            let center = sheet.get_pixel(x, 148);
+            for channel in 0..3 {
+                assert!(if channel == index {
+                    center[channel] > 190
+                } else {
+                    center[channel] < 35
+                });
+            }
+        }
+        // Portrait and landscape retain their full aspect ratio with padding.
+        assert!(sheet.get_pixel(128, 25)[0] > 190);
+        assert!(sheet.get_pixel(258, 148)[0] > 190);
+        assert!(contact_sheet(&prepared[..1], 256).unwrap().is_none());
+    }
 
     #[test]
     fn repeated_report_urls_keep_primary_first() {

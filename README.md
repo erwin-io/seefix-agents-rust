@@ -30,7 +30,7 @@ It is **off by default** until a paired benchmark on the AI laptop confirms that
 the same image corpus retains acceptable scope, category, urgency, risks and
 readable evidence at lower latency. Set it back to `0` and restart the agent to
 restore the existing two-pass behavior. No completion inference, shared Ollama
-transport, model, image resolution, concurrency or database schema is changed.
+transport, model, concurrency or database schema is changed.
 
 The compact fast path replaces the previous verbose combined schema, which
 generated 403–412 tokens and triggered the legacy recheck in two real laptop
@@ -39,14 +39,35 @@ risk codes, subject, observations and preliminary repair-hour range), with a
 224-token budget for one photo and 256 for multiple photos (never above the
 configured output limit). Rust maps these fields to the existing response,
 constructs the summary from observations, expands risk codes and applies
-the existing deterministic policy. All distinct prepared photos are retained at
-the existing resolution. Unsupported cause hypotheses are not invented.
+the existing deterministic policy. Unsupported cause hypotheses are not invented.
+
+**Multi-photo optimization:** the compact path presents 2–9 distinct photos as
+one numbered contact sheet by default. Exact duplicate prepared images are
+deduplicated; all distinct views are included without cropping. Three photos
+use a 768 × 276 pixel sheet at the default 256-pixel tile size. The original
+prepared views remain available for verification and the stored report photos
+are unchanged. Positive overview assessments require Maintenance Office review
+and disclose reduced panel resolution in their limitations. Smaller defects may
+be less visible; this is a preliminary screening path, not a guarantee of
+equivalent visual accuracy.
+
+- `SEEFIX_REPORT_CONTACT_SHEET_ENABLED=1` (default when single-pass is enabled)
+  uses the overview; set to `0` to send individual photos.
+- `SEEFIX_REPORT_CONTACT_SHEET_TILE_DIMENSION=256` (192–384) controls panel size.
+- `SEEFIX_REPORT_MULTI_PHOTO_DEADLINE_SECONDS=150` (30–600) limits one complete
+  multi-photo inference attempt, including fallback and Ollama slot waiting.
+  Attempts exceeding it fail without accepting an assessment. Existing job
+  retry and stale recovery policies still apply.
+
+This change addresses the observed three-photo compact request failure, followed
+by a 166.7-second expanded-context screening and a 110.1-second detailed request.
+The actual speed and accuracy must be measured on the laptop.
 
 The fast path accepts only valid positive facility evidence with medium/high
 certainty and a complete assessment. A confidently positive compact scope with
-incomplete detail now reuses that scope and requests only the original detailed
-visual pass, with human review. Negative, low-certainty, malformed or truncated
-responses fall back to the existing screening/detailed assessment. Earlier
+incomplete detail reuses that scope and requests only the detailed
+visual pass using the same visual input, with human review. Negative, low-certainty, malformed or truncated
+responses fall back to the existing screening/detailed assessment on the distinct prepared photos. Earlier
 positive evidence and risk flags are retained for human review if a subsequent
 recheck disagrees. Fallback can take longer than the old path. Priority policy
 and Maintenance Request generation are unchanged.
@@ -61,7 +82,7 @@ description. The caption is untrusted input, not authenticity evidence or proof
 of damage. Qwen must independently inspect the report photos. No DeepAI
 network calls, credentials or client-side integration are added here.
 
-Measure logs with `inference_path=single_pass compact=true`,
+Measure logs with `report contact_sheet`, `inference_path=single_pass compact=true contact_sheet=true`,
 `inference_path=detail_recheck`, or `inference_path=legacy_recheck` and the
 `compact_recheck_reason` diagnostic and existing Ollama timing metrics. Test clear
 hazards, normal intact facilities, unrelated and unclear images, multiple photos,

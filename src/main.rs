@@ -195,6 +195,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             multi_photo_max_dimension: setting("SEEFIX_REPORT_MULTI_PHOTO_MAX_DIMENSION", "384")
                 .parse::<u32>()?
                 .max(1),
+            multi_photo_contact_sheet_enabled: setting("SEEFIX_REPORT_CONTACT_SHEET_ENABLED", "1")
+                == "1",
+            contact_sheet_tile_dimension: setting(
+                "SEEFIX_REPORT_CONTACT_SHEET_TILE_DIMENSION",
+                "256",
+            )
+            .parse::<u32>()?
+            .clamp(192, 384),
+            multi_photo_deadline: Duration::from_secs(
+                setting("SEEFIX_REPORT_MULTI_PHOTO_DEADLINE_SECONDS", "150")
+                    .parse::<u64>()?
+                    .clamp(30, 600),
+            ),
             keep_alive: assistant.keep_alive.clone(),
             thresholds: [
                 setting("SEEFIX_RECURRENCE_THRESHOLD", "2")
