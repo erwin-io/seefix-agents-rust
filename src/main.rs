@@ -204,7 +204,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .parse::<u32>()?
             .clamp(192, 384),
             multi_photo_deadline: Duration::from_secs(
-                setting("SEEFIX_REPORT_MULTI_PHOTO_DEADLINE_SECONDS", "150")
+                setting("SEEFIX_REPORT_MULTI_PHOTO_DEADLINE_SECONDS", "75")
                     .parse::<u64>()?
                     .clamp(30, 600),
             ),

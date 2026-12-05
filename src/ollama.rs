@@ -120,6 +120,40 @@ impl Ollama {
         .await
     }
 
+    /// The fast report path is one visual request, including on context overflow.
+    /// Legacy/completion/chat methods retain their existing context retry policy.
+    pub async fn chat_single_request(
+        &self,
+        messages: Value,
+        schema: Value,
+        context: u32,
+        tokens: u32,
+        keep_alive: &str,
+    ) -> TransportResult<Value> {
+        let queued_at = Instant::now();
+        let _slot = Slot {
+            permit: Some(self.slots.acquire().await?),
+            released: &self.slot_released,
+        };
+        eprintln!(
+            "SEEFIX Ollama slot acquired queue_wait_ms={} output_tokens={} single_request=true",
+            queued_at.elapsed().as_millis(),
+            tokens
+        );
+        self.send_with_retry_policy(
+            ChatRequest {
+                messages,
+                schema,
+                context,
+                tokens,
+                keep_alive,
+            },
+            self.timeout,
+            false,
+        )
+        .await
+    }
+
     async fn queued_chat(
         &self,
         request: ChatRequest<'_>,
@@ -257,6 +291,15 @@ impl Ollama {
     }
 
     async fn send(&self, request: ChatRequest<'_>, timeout: Duration) -> TransportResult<Value> {
+        self.send_with_retry_policy(request, timeout, true).await
+    }
+
+    async fn send_with_retry_policy(
+        &self,
+        request: ChatRequest<'_>,
+        timeout: Duration,
+        retry_context: bool,
+    ) -> TransportResult<Value> {
         let started = Instant::now();
         let mut context = u64::from(request.context.max(4096));
         for attempt in 0..3 {
@@ -284,7 +327,7 @@ impl Ollama {
                 let detail = String::from_utf8_lossy(&snippet[..snippet.len().min(4000)]);
                 let overflow = detail.contains("exceed_context_size_error")
                     || detail.contains("exceeds the available context size");
-                if overflow && attempt < 2 {
+                if overflow && retry_context && attempt < 2 {
                     let unescaped = detail.replace(r#"\""#, r#"""#);
                     let prompt_tokens = PROMPT_TOKENS
                         .captures(&unescaped)
@@ -312,9 +355,10 @@ impl Ollama {
                 response["load_duration"].as_u64(), response["prompt_eval_duration"].as_u64(),
                 response["eval_duration"].as_u64(),
             );
-            if response["done_reason"]
-                .as_str()
-                .is_some_and(|reason| reason.eq_ignore_ascii_case("length"))
+            if retry_context
+                && response["done_reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.eq_ignore_ascii_case("length"))
                 && prompt_tokens.saturating_add(generated) >= context - 64
             {
                 if let Some(next) = expanded_context(context, prompt_tokens, request.tokens) {

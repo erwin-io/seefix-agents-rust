@@ -29,19 +29,18 @@ After those gates pass, stop the Python Agent and verify its workers have exited
 It is **off by default** until a paired benchmark on the AI laptop confirms that
 the same image corpus retains acceptable scope, category, urgency, risks and
 readable evidence at lower latency. Set it back to `0` and restart the agent to
-restore two-pass visual inference (the safer draft and planning rules remain active). No completion inference, shared Ollama
-transport, model, concurrency or database schema is changed.
+restore two-pass visual inference (the safer draft and planning rules remain active). No completion inference, model, concurrency or database schema is changed.
+The reporter-only transport opts out of automatic context expansion.
 
-The v25 compact fast path requests four fields (scope, category, certainty
-and up to three distinct defect findings). Each finding contains only the
-affected component/location and concrete observed condition. No model severity
-or risk labels are requested. Rust determines the urgency and risk indicators
-from the recorded observations, with the existing category policy floors.
-Old-style responses that include an unsupported urgency or flag are normalized
-and their claims remain in the audit record. A valid positive observation
-(including low confidence) proceeds to human review without a second severity
-inference. Malformed/non-positive scope responses retain the bounded legacy
-verification; completion inference is untouched.
+The v26 compact fast path requests three fields (defect findings, category,
+and certainty). Each finding contains the affected component/location and
+concrete observed condition. No scope, severity or risk labels are requested.
+Rust derives scope from concrete observations and retains v25 urgency and
+priority rules, including category floors. Valid defects are not discarded
+because an old-format response contains a contradictory scope label; such
+disagreement reduces certainty and requires human review. A missing or
+contradictory category is derived where possible from the observed defect.
+No extra visual or severity request is issued on this path.
 
 Actual visible imminent hazards can still warrant Critical; visibly compromised
 protective supports or serious access hazards warrant High. Localized chips,
@@ -78,23 +77,25 @@ equivalent visual accuracy.
 - `SEEFIX_REPORT_CONTACT_SHEET_ENABLED=1` (default when single-pass is enabled)
   uses the overview; set to `0` to send individual photos.
 - `SEEFIX_REPORT_CONTACT_SHEET_TILE_DIMENSION=256` (192–384) controls panel size.
-- `SEEFIX_REPORT_MULTI_PHOTO_DEADLINE_SECONDS=150` (30–600) limits one complete
-  multi-photo inference attempt, including fallback and Ollama slot waiting.
-  Attempts exceeding it fail without accepting an assessment. Existing job
-  retry and stale recovery policies still apply.
+- `SEEFIX_REPORT_MULTI_PHOTO_DEADLINE_SECONDS=75` (30–600) controls the
+  multi-photo inference deadline. In fast mode, single- and multi-photo
+  inference (including Ollama slot waiting) is capped at 75 seconds or the
+  configured deadline, whichever is shorter. The explicit legacy mode
+  remains available for comparison.
 
-The latest laptop log measured 61.1 seconds for the original compact request
-and 45.0 seconds for the unsuccessful severity recheck. V25 removes that
-recheck, reduces padded vision input, batches settings and duplicate-candidate
-database operations, and logs persistence time and the final score inputs.
-Actual end-to-end speed and visual quality must be measured on the laptop.
-
-The fast path accepts valid positive facility evidence, including Low certainty, for human review. A confidently positive compact scope with
-incomplete detail reuses that scope and requests only the detailed
-visual pass using the same visual input, with human review. Negative, malformed or truncated
-responses fall back to the existing screening/detailed assessment on the distinct prepared photos. Earlier
-positive evidence and risk flags are retained for human review if a subsequent
-recheck disagrees. Fallback can take longer than the old path. The deterministic priority policy and category safety floors remain unchanged: ordinary surface damage can remain Medium; visibly compromised protective supports warrant High inspection priority, and visible immediate danger remains Critical. Unsupported AI severity or risk labels are never the basis of the score; genuine hazards remain eligible for escalation.
+The laptop's v25 three-photo report (two distinct prepared images) spent
+48.5 seconds on compact inference, 92.0 seconds re-encoding the originals
+for legacy screening, then hit the 150-second deadline during detailed
+assessment. The external worker later retried. V26 eliminates automatic
+legacy fallback and context expansion in the fast path. A valid ambiguous
+or non-positive contact-sheet response is referred to human review as
+insufficient evidence, without inventing a damage assessment or maintenance
+draft. Invalid/truncated responses, transport failures and timeouts still
+fail the attempt; external worker retry and stale recovery policies continue
+to apply. The fast path does not guarantee positive defect detection or
+equivalence to the legacy visual assessment. Actual end-to-end latency and
+visual quality must be measured on the AI laptop; completion inference is
+unchanged.
 
 **Grounded Maintenance Request drafts:** draft generation now uses the recorded
 defect findings directly, without an extra text-only Qwen call. For old or

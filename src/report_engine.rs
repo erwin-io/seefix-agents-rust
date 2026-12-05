@@ -104,18 +104,18 @@ impl EngineState {
             self.single_pass_enabled,
             overview.as_ref().map(|(sheet, _, _)| sheet.as_str()),
         );
-        // Bound the entire multi-photo inference attempt, including any
-        // context expansion or corrective recheck, rather than giving each
-        // request a separate 180-second window.
-        let mut result = if compact_multi {
-            match tokio::time::timeout(self.multi_photo_deadline, infer).await {
+        // One fast request, including slot waiting. Cap old 150-second
+        // configuration to 75 seconds on fast reports (single or multiple).
+        let mut result = if self.single_pass_enabled {
+            let deadline = self.multi_photo_deadline.min(Duration::from_secs(75));
+            match tokio::time::timeout(deadline, infer).await {
                 Ok(outcome) => outcome?,
                 Err(_) => {
                     eprintln!(
-                        "SEEFIX report multi_photo_deadline report_id={report} deadline_s={}",
-                        self.multi_photo_deadline.as_secs()
+                        "SEEFIX report fast_deadline report_id={report} deadline_s={} no_legacy_fallback=true",
+                        deadline.as_secs()
                     );
-                    return Err("Multi-photo report inference exceeded the configured total deadline; no assessment was accepted.".into());
+                    return Err("Fast report inference exceeded the total deadline; no assessment was accepted.".into());
                 }
             }
         } else {
