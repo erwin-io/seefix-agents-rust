@@ -203,6 +203,9 @@ async fn reporter_fast_path_sends_each_photo_once_and_treats_caption_as_data() {
             assert!(body["format"]["properties"]["u"].is_null());
             let prompt = body["messages"][1]["content"].as_str().unwrap();
             assert!(prompt.contains("Rust determines priority"));
+            assert!(prompt.contains("Scan the whole scene"));
+            assert!(prompt.contains("most consequential"));
+            assert!(!prompt.contains("Look carefully at the base of rail posts"));
             assert!(prompt.contains("untrusted supplemental data"));
             assert!(prompt.contains("Human note: rubble on steps"));
             assert!(!prompt.contains("MALICIOUS_CAPTION"));
@@ -254,10 +257,16 @@ async fn reporter_single_pass_normalizes_false_critical_and_keeps_real_hazards()
     let anchor = json!({"s":"damage","c":"structural","q":"Low","e":[{"p":"concrete around railing post base","d":"cracked and separated concrete at anchorage"}]});
     let unstable = json!({"s":"damage","c":"structural","q":"Medium","e":[{"p":"railing post","d":"visibly loose and leaning post"}]});
     let critical = json!({"s":"damage","c":"structural","q":"High","e":[{"p":"stairway edge","d":"collapsed concrete and unprotected drop"}]});
+    let severe_obstruction = json!({"c":"structural","q":"Medium","e":[
+        {"p":"stair rail base","d":"chipped concrete"},
+        {"p":"indoor stair flight","d":"rubble covers several steps"},
+        {"p":"wall below staircase","d":"large section of missing plaster and exposed masonry"}
+    ]});
     for (first, urgency, points) in [
         (faulty, "Medium", 50),
         (anchor, "Medium", 50),
         (unstable, "High", 75),
+        (severe_obstruction, "High", 75),
         (critical, "Critical", 100),
     ] {
         let calls = Arc::new(AtomicUsize::new(0));

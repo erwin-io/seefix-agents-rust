@@ -14,8 +14,8 @@ const RECHECK: &str = include_str!("../sql/inspection_recheck.txt");
 const COMBINED: &str = include_str!("../sql/inspection_combined.txt");
 const MULTIPLE_PHOTOS: &str = "Assess every attached photo together; the first is the primary view. A visible issue in any photo can establish a maintenance issue. Classify the most safety-relevant issue, retain all relevant risk flags, and use photo numbers when useful. Clean or unrelated photos cannot negate a visible hazard.";
 pub const VERSION: &str = "facility-inspection-v18-shared-prompt-evidence-summary";
-pub const SINGLE_PASS_VERSION: &str = "facility-inspection-v26-evidence-first-single-request";
-pub const CONTACT_SHEET_VERSION: &str = "facility-inspection-v26-contact-sheet-single-request";
+pub const SINGLE_PASS_VERSION: &str = "facility-inspection-v27-scene-hazard-single-request";
+pub const CONTACT_SHEET_VERSION: &str = "facility-inspection-v27-contact-sheet-scene-hazard";
 const DISPLAY_SUMMARY_MAX_CHARS: usize = 420;
 const COMPACT_OUTPUT_TOKENS: u32 = 224;
 const COMPACT_MULTI_PHOTO_TOKENS: u32 = 256;
@@ -653,7 +653,7 @@ fn compact_candidate(response: &Value) -> std::result::Result<CompactCandidate, 
         return Err("invalid_shape");
     }
     let entries = value["e"].as_array().ok_or("invalid_evidence")?;
-    let (findings, partial) = parse_findings(entries);
+    let (mut findings, partial) = parse_findings(entries);
     let raw_category = value["c"].as_str().unwrap_or("uncertain");
     let raw_scope = value["s"].as_str().unwrap_or("");
     let confidence = value["q"]
@@ -688,6 +688,24 @@ fn compact_candidate(response: &Value) -> std::result::Result<CompactCandidate, 
             assessment: None,
         });
     }
+    // Lead the summary and grounded maintenance draft with the most consequential
+    // recorded fact, regardless of model output order. Keep peers in original order.
+    findings.sort_by_key(|f| {
+        let (risk, _) = evidence_risks(&f.component, &f.condition);
+        std::cmp::Reverse(if risk.immediate_danger {
+            3
+        } else if risk.blocked_access_or_exit
+            || risk.structural_instability_indicator
+            || risk.electrical_exposure
+            || risk.fire_or_smoke_indicator
+            || risk.active_flooding
+            || major_walking_surface_damage(&f.component, &f.condition)
+        {
+            2
+        } else {
+            1
+        })
+    });
     let evidence: Vec<_> = findings.iter().map(finding_text).collect();
     let mut claimed = Flags::default();
     let mut supported = Flags::default();
@@ -756,6 +774,87 @@ fn contains_any(text: &str, terms: &[&str]) -> bool {
     terms.iter().any(|term| text.contains(term))
 }
 
+// Broken circulation surfaces can warrant High inspection priority without
+// claiming verified instability or a blocked exit. Keep localized chips,
+// rail-base cracks and disturbed finishes distinct from broken steps/surfaces.
+fn major_walking_surface_damage(component: &str, condition: &str) -> bool {
+    let p = component.to_ascii_lowercase();
+    let d = condition.to_ascii_lowercase();
+    let t = format!("{p}: {d}");
+    let route = contains_any(
+        &p,
+        &[
+            "stair", "step", "tread", "landing", "walkway", "corridor", "ramp", "passage",
+        ],
+    );
+    let nonwalking_component = contains_any(
+        &p,
+        &[
+            "rail",
+            "post base",
+            "anchor",
+            "wall",
+            "ceiling",
+            "door frame",
+        ],
+    );
+    let local_or_finish = contains_any(
+        &t,
+        &[
+            "post base",
+            "anchorage",
+            "rail base",
+            "railing base",
+            "paint",
+            "plaster",
+            "finish",
+            "cosmetic",
+            "surface coating",
+            "small chip",
+            "minor chip",
+            "small crack",
+            "hairline",
+            "localized chip",
+            "chipped edge",
+            "edge chip",
+        ],
+    );
+    // A concrete broken/cracked walking surface, missing step, or opening is
+    // a physical issue; neither "severe" nor "unsafe" alone is evidence.
+    route
+        && !nonwalking_component
+        && !local_or_finish
+        && (positive_observation(
+            &d,
+            &[
+                "cracked and broken",
+                "broken and cracked",
+                "broken step",
+                "broken tread",
+                "broken stair",
+                "missing step",
+                "missing tread",
+                "hole through",
+                "large hole",
+                "missing section of concrete",
+                "concrete has broken away",
+                "concrete broken away",
+                "broken concrete across",
+                "collapsed step",
+            ],
+        ))
+}
+
+fn positive_observation(text: &str, terms: &[&str]) -> bool {
+    terms.iter().any(|term| {
+        text.contains(term)
+            && !text.contains(&format!("no {term}"))
+            && !text.contains(&format!("no visible {term}"))
+            && !text.contains(&format!("not {term}"))
+            && !text.contains(&format!("without {term}"))
+    })
+}
+
 // These rules grade recorded visible facts, not the actual engineering
 // condition. Explicit physical hazards can escalate without any model risk
 // label; vague labels and proximity to a component cannot prove instability.
@@ -763,15 +862,7 @@ fn evidence_risks(component: &str, condition: &str) -> (Flags, bool) {
     let p = component.to_ascii_lowercase();
     let d = condition.to_ascii_lowercase();
     let t = format!("{p}: {d}");
-    let positive = |terms: &[&str]| {
-        terms.iter().any(|term| {
-            d.contains(term)
-                && !d.contains(&format!("no {term}"))
-                && !d.contains(&format!("no visible {term}"))
-                && !d.contains(&format!("not {term}"))
-                && !d.contains(&format!("without {term}"))
-        })
-    };
+    let positive = |terms: &[&str]| positive_observation(&d, terms);
     let support = contains_any(
         &t,
         &[
@@ -903,19 +994,118 @@ fn evidence_risks(component: &str, condition: &str) -> (Flags, bool) {
         "overflow",
         "running water",
     ]);
-    let blocked = positive(&[
-        "blocked",
-        "obstruct",
-        "impassable",
-        "covered by rubble",
-        "rubble covers",
-        "debris blocking",
-    ]) && contains_any(
+    let route = contains_any(
         &t,
         &[
-            "stair", "exit", "route", "access", "walkway", "door", "corridor", "passage", "path",
+            "stair", "step", "tread", "landing", "exit", "route", "access", "walkway", "door",
+            "corridor", "passage", "path", "ramp",
         ],
     );
+    let loose_material = positive(&[
+        "rubble",
+        "debris",
+        "broken concrete",
+        "fallen masonry",
+        "fallen plaster",
+    ]);
+    // Recognize visible obstruction described without the literal word
+    // "blocked". Mere litter, dirt or scattered fragments are not enough.
+    let route_component = contains_any(
+        &p,
+        &[
+            "stair", "step", "tread", "landing", "exit", "route", "access", "walkway", "doorway",
+            "corridor", "passage", "path", "ramp",
+        ],
+    ) && !contains_any(
+        &p,
+        &[
+            "wall",
+            "rail",
+            "ceiling",
+            "door frame",
+            "post base",
+            "anchor",
+            "pipe",
+        ],
+    );
+    let explicit_route_effect = positive(&[
+        "cover the steps",
+        "cover the stairs",
+        "cover the staircase",
+        "covers the steps",
+        "covers several steps",
+        "covers the stairs",
+        "covers the staircase",
+        "covering the steps",
+        "covering the stairs",
+        "covering the staircase",
+        "across the steps",
+        "across the stairs",
+        "across the walkway",
+        "across the passage",
+        "across the corridor",
+        "across the ramp",
+        "across multiple steps",
+        "across several steps",
+    ]);
+    let obstructed_by_material = (route_component || explicit_route_effect)
+        && loose_material
+        && positive(&[
+            "covered",
+            "cover ",
+            "covers",
+            "covering",
+            "filled with",
+            "filled by",
+            "full of",
+            "piles of",
+            "piled across",
+            "heaped across",
+            "strewn across",
+            "across multiple",
+            "across several",
+            "across the steps",
+            "across the stairs",
+            "across the walkway",
+            "across the passage",
+            "across all",
+        ])
+        && !contains_any(
+            &d,
+            &[
+                "small amount",
+                "few pieces",
+                "minor debris",
+                "light dust",
+                "not obstructed",
+                "not blocked",
+                "passage remains clear",
+                "path remains clear",
+            ],
+        );
+    let blocked = route
+        && !contains_any(
+            &d,
+            &[
+                "not obstructed",
+                "not blocked",
+                "unobstructed",
+                "unblocked",
+                "without blocking",
+                "no obstruction",
+                "no blockage",
+            ],
+        )
+        && (positive(&[
+            "blocked",
+            "obstructed",
+            "obstructing",
+            "impassable",
+            "debris blocking",
+            "rubble blocking",
+            "blocks the",
+            "blocking the",
+        ]) || obstructed_by_material);
     let direct_danger = positive(&[
         "unprotected drop",
         "unguarded edge",
@@ -941,6 +1131,10 @@ fn evidence_risks(component: &str, condition: &str) -> (Flags, bool) {
         "blocked sole exit",
         "only exit blocked",
         "blocked emergency exit",
+        "emergency exit blocked",
+        "emergency exit is blocked",
+        "sole exit blocked",
+        "only exit is blocked",
     ]) || (instability
         && positive(&["collapsed", "collapsing"])
         && contains_any(
@@ -981,9 +1175,11 @@ fn normalize_evidence(a: &mut Assessment, raw_model_urgency: Value) {
     let original = serde_json::to_value(&claimed).unwrap();
     let mut flags = Flags::default();
     let mut field_review = false;
+    let mut major_surface = false;
     if let Some(findings) = a.defect_findings.as_mut() {
         for f in findings {
             let (risk, review) = evidence_risks(&f.component, &f.condition);
+            major_surface |= major_walking_surface_damage(&f.component, &f.condition);
             f.risk_flags = risk.clone();
             flags.preserve_positive(&risk);
             field_review |= review;
@@ -1015,7 +1211,7 @@ fn normalize_evidence(a: &mut Assessment, raw_model_urgency: Value) {
         || flags.blocked_access_or_exit;
     // No unsupported model urgency/boolean may create a Critical score.
     let mut urgency = floor(&a.category).unwrap_or(Urgency::Medium);
-    if safety_flags {
+    if safety_flags || major_surface {
         urgency = urgency.max(Urgency::High);
     }
     if flags.immediate_danger {
@@ -1024,6 +1220,7 @@ fn normalize_evidence(a: &mut Assessment, raw_model_urgency: Value) {
     // Inconclusive safety claims remain prominent for staff, separately
     // from routine maintenance scoring. Never treat this as safety clearance.
     field_review |= flags.immediate_danger
+        || major_surface
         || safety_flags
         || unsupported
             .iter()
@@ -1046,14 +1243,18 @@ fn normalize_evidence(a: &mut Assessment, raw_model_urgency: Value) {
     }
     a.recommended_urgency = urgency;
     a.risk_flags = flags;
-    a.urgency_reason=format!("Rust calculated {:?} from recorded visible evidence and category floor; no photo establishes engineering safety.",urgency);
+    a.urgency_reason = if major_surface {
+        format!("Rust calculated {urgency:?}: recorded breakage of a walking surface warrants at least High inspection priority; actual stability requires field verification.")
+    } else {
+        format!("Rust calculated {urgency:?} from recorded visible evidence and category floor; no photo establishes engineering safety.")
+    };
     if field_review {
         a.limitation=Some("Prompt qualified field safety review required; do not rely on damaged supports or assume the area is safe. Actual stability, access controls and repair scope must be verified on site.".into());
     }
     a.risk_verification = Some(
         json!({"status":"evidence_normalized","raw_model_urgency":raw_model_urgency,
         "raw_claimed_flags":original,"unsupported_claims":unsupported,"effective_evidence_flags":normalized,
-        "field_safety_review_required":field_review,"inference_recheck":false}),
+        "field_safety_review_required":field_review,"major_walking_surface_damage":major_surface,"inference_recheck":false}),
     );
 }
 
@@ -1170,7 +1371,7 @@ pub async fn infer_with_overview(
     };
     if single_pass {
         let mut compact_messages = overview_messages(COMBINED, true);
-        compact_messages[0]["content"]=json!("Extract concrete visible facility defects. Inspect all panels. Even minor damage is a finding. Return only the requested JSON; never certify safety.");
+        compact_messages[0]["content"]=json!("Inspect the entire scene and all panels. Prioritize concrete observations of access obstruction and serious damage, then minor defects. Return only requested JSON; never certify safety.");
         let budget = if images.len() > 1 {
             COMPACT_MULTI_PHOTO_TOKENS
         } else {
@@ -1469,6 +1670,9 @@ pub fn apply_policy(
             _ => {}
         }
     }
+    if assessment["risk_verification"]["major_walking_surface_damage"] == true {
+        reasons.push("Recorded breakage of a walking surface requires at least High inspection priority; actual stability is unverified.".into());
+    }
     if assessment["field_safety_review_required"] == true {
         review = true;
         reasons.push("Prompt qualified field safety review required; the advisory maintenance score is not a safety clearance.".into());
@@ -1607,6 +1811,108 @@ mod tests {
             "chipped paint; person visible in the distance",
         );
         assert!(!risk.public_access_exposure && !risk.immediate_danger);
+    }
+
+    #[test]
+    fn indoor_staircase_regression_escalates_even_when_model_omits_rubble() {
+        // Exact evidence recorded on RPT-2026-000042, not invented debris.
+        let reply = json!({"message":{"content":json!({
+            "c":"structural","q":"Medium","e":[
+                {"p":"base of the rail post on the left side of the staircase","d":"green railing on staircase severely damaged with a large chip at the base of the railpost"},
+                {"p":"base of the staircase","d":"concrete on the lower part of the staircase is cracked and broken"},
+                {"p":"wall behind the staircase","d":"large section of exposed concrete and damaged plaster"}
+            ]
+        }).to_string()},"done_reason":"stop"});
+        let c = compact_candidate(&reply).unwrap();
+        let mut result = assemble(c.scope, c.assessment);
+        apply_policy(
+            &mut result,
+            &json!({"DefaultUrgency":"Medium"}),
+            &scoring::Context::default(),
+        )
+        .unwrap();
+        assert_eq!(result["assessment"]["recommended_urgency"], "High");
+        assert_eq!(result["priority"]["total"], 75);
+        assert_eq!(
+            result["assessment"]["risk_flags"]["blocked_access_or_exit"],
+            false
+        );
+        assert_eq!(
+            result["assessment"]["risk_flags"]["structural_instability_indicator"],
+            false
+        );
+        assert_eq!(
+            result["assessment"]["risk_flags"]["immediate_danger"],
+            false
+        );
+        assert_eq!(
+            result["assessment"]["risk_verification"]["major_walking_surface_damage"],
+            true
+        );
+        assert_eq!(result["assessment"]["field_safety_review_required"], true);
+        assert!(result["assessment"]["summary"]
+            .as_str()
+            .unwrap()
+            .starts_with("Visible defect: base of the staircase"));
+    }
+
+    #[test]
+    fn scene_obstruction_calibration_is_not_a_blanket_staircase_escalation() {
+        for (p, d) in [
+            ("stair flight", "rubble covers several steps"),
+            ("stairs", "steps filled with broken concrete and debris"),
+            ("walkway", "piles of fallen masonry across the walkway"),
+            ("corridor floor", "debris covering the corridor"),
+            ("ramp", "rubble strewn across several sections"),
+        ] {
+            let (risk, _) = evidence_risks(p, d);
+            assert!(risk.blocked_access_or_exit, "{p}: {d}");
+            assert!(!risk.immediate_danger, "{p}: {d}");
+        }
+        for (p, d) in [
+            (
+                "stair tread",
+                "chipped and stained concrete with a few pieces of debris at the edge",
+            ),
+            (
+                "wall behind staircase",
+                "wall covered with debris and damaged plaster",
+            ),
+            ("rail post base", "cracked concrete beside railing"),
+            ("stairs", "scattered debris, route not blocked"),
+            ("walkway", "small amount of debris covering the edge"),
+            ("stair tread", "chipped paint, unobstructed steps"),
+            ("corridor", "rubble near wall, without blocking access"),
+        ] {
+            let (risk, _) = evidence_risks(p, d);
+            assert!(
+                !risk.blocked_access_or_exit && !risk.immediate_danger,
+                "{p}: {d}"
+            );
+            assert!(!major_walking_surface_damage(p, d), "{p}: {d}");
+        }
+        assert!(major_walking_surface_damage(
+            "stair landing",
+            "concrete cracked and broken"
+        ));
+        assert!(!major_walking_surface_damage(
+            "concrete at rail post base",
+            "cracked and broken concrete locally"
+        ));
+        assert!(!major_walking_surface_damage(
+            "stair tread",
+            "paint cracked and broken"
+        ));
+        assert!(
+            evidence_risks("emergency exit", "blocked emergency exit")
+                .0
+                .immediate_danger
+        );
+        assert!(
+            evidence_risks("stairway edge", "collapsed stairs and unprotected drop")
+                .0
+                .immediate_danger
+        );
     }
 
     #[test]

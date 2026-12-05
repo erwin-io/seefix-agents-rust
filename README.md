@@ -32,7 +32,7 @@ readable evidence at lower latency. Set it back to `0` and restart the agent to
 restore two-pass visual inference (the safer draft and planning rules remain active). No completion inference, model, concurrency or database schema is changed.
 The reporter-only transport opts out of automatic context expansion.
 
-The v26 compact fast path requests three fields (defect findings, category,
+The v27 compact fast path requests three fields (defect findings, category,
 and certainty). Each finding contains the affected component/location and
 concrete observed condition. No scope, severity or risk labels are requested.
 Rust derives scope from concrete observations and retains v25 urgency and
@@ -40,7 +40,14 @@ priority rules, including category floors. Valid defects are not discarded
 because an old-format response contains a contradictory scope label; such
 disagreement reduces certainty and requires human review. A missing or
 contradictory category is derived where possible from the observed defect.
-No extra visual or severity request is issued on this path.
+No extra visual or severity request is issued on this path. V27 prioritizes
+whole-scene access/safety evidence over small cosmetic findings. Rubble piles
+covering steps or other walking routes elevate to High; recorded breakage of
+walking surfaces can also elevate to High without asserting instability or
+blocked exits. Leading summary/draft facts are ordered by evidence-based risk.
+Localized chips and cracks at rail-post bases retain the previous Medium floor
+and field-safety-review rule when actual displacement is not observed. Critical
+still requires a concrete immediate-danger observation, not a severity label.
 
 Actual visible imminent hazards can still warrant Critical; visibly compromised
 protective supports or serious access hazards warrant High. Localized chips,
