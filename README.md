@@ -22,3 +22,35 @@ The compatible API schema and interactive documentation are available at `/opena
 Cutover requires the full route and database parity suite, isolated queue concurrency and fencing tests, Windows startup, and a measured comparison with the Python service on the shared Qwen model. Keep the production service on Python while those gates are open.
 
 After those gates pass, stop the Python Agent and verify its workers have exited before starting Rust on loopback port 8000. Verify database, Ollama and worker health, then exercise the production API health check. On rollback, stop Rust and verify its workers have exited before restarting Python with its existing settings. Use the established stale-attempt recovery for any job interrupted while processing.
+
+### Experimental reporter-only single-pass assessment
+
+`SEEFIX_REPORT_SINGLE_PASS_ENABLED=1` enables the guarded reporter optimization.
+It is **off by default** until a paired benchmark on the AI laptop confirms that
+the same image corpus retains acceptable scope, category, urgency, risks and
+readable evidence at lower latency. Set it back to `0` and restart the agent to
+restore the existing two-pass behavior. No completion inference, shared Ollama
+transport, model, image resolution, concurrency or database schema is changed.
+
+The fast path requests scope and detailed assessment together with all distinct
+prepared photos. It accepts only complete, validated positive facility evidence,
+usable images and medium/high certainty, with explicit risk flags. Negative,
+uncertain, conflicting or invalid responses fall back to the existing visual
+screening/detailed assessment. Earlier positive evidence is retained for human
+review if a subsequent recheck disagrees. Fallback can take longer than the old
+path. Priority policy and Maintenance Request generation are unchanged.
+
+**Mobile caption integration contract (future mobile work):** the reporter app
+can obtain the image description alongside its authenticity check and send the
+description as supplemental report metadata through the existing HTTP submission
+to seefix-api. The existing `description` and `notes` fields are persisted in
+Reports and read by Rust. Preserve the reporter's own text; a labeled bounded
+caption can be appended to notes rather than overwriting the reporter's
+description. The caption is untrusted input, not authenticity evidence or proof
+of damage. Qwen must independently inspect the report photos. No DeepAI
+network calls, credentials or client-side integration are added here.
+
+Measure logs with `inference_path=single_pass` vs
+`inference_path=legacy_recheck` and existing Ollama timing metrics. Test clear
+hazards, normal intact facilities, unrelated and unclear images, multiple photos,
+and misleading captions. A real benchmark is required before enabling by default.

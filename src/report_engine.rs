@@ -16,6 +16,7 @@ pub struct EngineState {
     pub downloader: ImageDownloader,
     pub context: u32,
     pub tokens: u32,
+    pub single_pass_enabled: bool,
     pub multi_photo_max_dimension: u32,
     pub keep_alive: String,
     pub thresholds: [i32; 4],
@@ -76,18 +77,23 @@ impl EngineState {
             prepared.iter().map(|photo| photo.processed_width.max(photo.processed_height)).max().unwrap_or_default(),
             self.tokens
         );
-        let mut result = inspection::infer(
+        let mut result = inspection::infer_with_mode(
             &self.ollama,
             &images,
             &metadata,
             self.context,
             self.tokens,
             &self.keep_alive,
+            self.single_pass_enabled,
         )
         .await?;
         result["provider"] = json!("ollama");
         result["model_id"] = json!(self.ollama.model);
-        result["prompt_version"] = json!(inspection::VERSION);
+        result["prompt_version"] = json!(if self.single_pass_enabled {
+            inspection::SINGLE_PASS_VERSION
+        } else {
+            inspection::VERSION
+        });
         result["image_count"] = json!(images.len());
         result["submitted_image_count"] = json!(photos.len());
         result["original_width"] = json!(primary.original_width);

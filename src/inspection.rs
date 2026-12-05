@@ -11,8 +11,10 @@ const SYSTEM: &str = include_str!("../sql/inspection_system.txt");
 const SCOPE: &str = include_str!("../sql/inspection_scope.txt");
 const USER: &str = include_str!("../sql/inspection_user.txt");
 const RECHECK: &str = include_str!("../sql/inspection_recheck.txt");
+const COMBINED: &str = include_str!("../sql/inspection_combined.txt");
 const MULTIPLE_PHOTOS: &str = "Assess every attached photo together; the first is the primary view. A visible issue in any photo can establish a maintenance issue. Classify the most safety-relevant issue, retain all relevant risk flags, and use photo numbers when useful. Clean or unrelated photos cannot negate a visible hazard.";
 pub const VERSION: &str = "facility-inspection-v18-shared-prompt-evidence-summary";
+pub const SINGLE_PASS_VERSION: &str = "facility-inspection-v19-guarded-single-pass";
 const DISPLAY_SUMMARY_MAX_CHARS: usize = 420;
 
 #[derive(Deserialize)]
@@ -259,6 +261,107 @@ fn floor(category: &str) -> Option<Urgency> {
     }
 }
 
+// Build from the established schemas so scope, categories and estimates cannot
+// silently diverge. Require explicit risk flags for the experimental fast path.
+fn combined_schema() -> crate::report_engine::Result<Value> {
+    let scope: Value = serde_json::from_str(include_str!("../sql/inspection_scope_schema.json"))?;
+    let mut assessment: Value =
+        serde_json::from_str(include_str!("../sql/inspection_schema.json"))?;
+    let mut definitions = assessment
+        .as_object_mut()
+        .and_then(|object| object.remove("$defs"))
+        .ok_or("Missing assessment schema definitions")?;
+    let risks = definitions["RiskFlags"]["properties"]
+        .as_object()
+        .ok_or("Missing risk flag schema")?
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    definitions["RiskFlags"]["required"] = json!(risks);
+    Ok(json!({
+        "type":"object","additionalProperties":false,
+        "properties":{
+            "scope":scope,
+            "assessment":{"anyOf":[assessment,{"type":"null"}]}
+        },
+        "required":["scope","assessment"],
+        "$defs":definitions
+    }))
+}
+
+struct CombinedCandidate {
+    scope: ScopeEvidence,
+    assessment: Option<Assessment>,
+}
+
+fn combined_candidate(response: &Value) -> Option<CombinedCandidate> {
+    // A truncated or repaired response must never qualify for the fast path.
+    if response["done_reason"] == "length" {
+        return None;
+    }
+    let raw = response["message"]["content"].as_str()?;
+    let value: Value = serde_json::from_str(raw).ok()?;
+    let object = value.as_object()?;
+    if object.len() != 2 || !object.contains_key("scope") || !object.contains_key("assessment") {
+        return None;
+    }
+    let scope: ScopeEvidence = serde_json::from_value(value["scope"].clone()).ok()?;
+    if !scope.valid() {
+        return None;
+    }
+    let assessment = (|| {
+        let flags = value["assessment"]["risk_flags"].as_object()?;
+        let required = [
+            "immediate_danger",
+            "electrical_exposure",
+            "fire_or_smoke_indicator",
+            "structural_instability_indicator",
+            "active_flooding",
+            "blocked_access_or_exit",
+            "public_access_exposure",
+        ];
+        if flags.len() != required.len()
+            || required
+                .iter()
+                .any(|key| !flags.get(*key).is_some_and(Value::is_boolean))
+        {
+            return None;
+        }
+        let a: Assessment = serde_json::from_value(value["assessment"].clone()).ok()?;
+        (a.fully_valid()
+            && a.observed_evidence
+                .iter()
+                .all(|item| within(item.trim(), 1, 240)))
+        .then_some(a)
+    })();
+    Some(CombinedCandidate { scope, assessment })
+}
+
+impl CombinedCandidate {
+    fn eligible(&self) -> bool {
+        self.scope.decision() == "Facility Issue"
+            && self.scope.facility_visible
+            && self.scope.image_usable
+            && self.assessment.as_ref().is_some_and(|a| {
+                matches!(a.analysis_certainty.as_str(), "Medium" | "High")
+                    && a.category != "Other or Uncertain"
+                    && readable_summary(&a.summary, &a.category) == a.summary.trim()
+            })
+    }
+}
+
+impl Flags {
+    fn preserve_positive(&mut self, other: &Self) {
+        self.immediate_danger |= other.immediate_danger;
+        self.electrical_exposure |= other.electrical_exposure;
+        self.fire_or_smoke_indicator |= other.fire_or_smoke_indicator;
+        self.structural_instability_indicator |= other.structural_instability_indicator;
+        self.active_flooding |= other.active_flooding;
+        self.blocked_access_or_exit |= other.blocked_access_or_exit;
+        self.public_access_exposure |= other.public_access_exposure;
+    }
+}
+
 pub async fn infer(
     ollama: &Ollama,
     images: &[String],
@@ -266,6 +369,20 @@ pub async fn infer(
     context: u32,
     tokens: u32,
     keep_alive: &str,
+) -> crate::report_engine::Result<Value> {
+    infer_with_mode(ollama, images, metadata, context, tokens, keep_alive, false).await
+}
+
+/// The default legacy path is retained for comparison and emergency rollback.
+/// Single-pass trials accept only clear, complete positive visual evidence.
+pub async fn infer_with_mode(
+    ollama: &Ollama,
+    images: &[String],
+    metadata: &Value,
+    context: u32,
+    tokens: u32,
+    keep_alive: &str,
+    single_pass: bool,
 ) -> crate::report_engine::Result<Value> {
     let messages = |prompt: &str, include_metadata: bool| {
         let mut content = if images.len() > 1 {
@@ -286,7 +403,31 @@ pub async fn infer(
             {"role":"user","content":content,"images":images}
         ])
     };
-    let scope = ollama
+    let mut candidate = None;
+    if single_pass {
+        let response = ollama
+            .chat(
+                messages(COMBINED, true),
+                combined_schema()?,
+                context,
+                tokens,
+                keep_alive,
+            )
+            .await;
+        match response {
+            Ok(response) => candidate = combined_candidate(&response),
+            Err(_) => eprintln!(
+                "SEEFIX reporter single-pass request failed; using legacy visual screening"
+            ),
+        }
+        if candidate.as_ref().is_some_and(CombinedCandidate::eligible) {
+            let CombinedCandidate { scope, assessment } = candidate.take().unwrap();
+            eprintln!("SEEFIX reporter inference_path=single_pass");
+            return Ok(assemble(scope, assessment));
+        }
+        eprintln!("SEEFIX reporter inference_path=legacy_recheck");
+    }
+    let mut scope = ollama
         .structured_chat(
             ChatRequest {
                 messages: messages(SCOPE, true),
@@ -299,6 +440,22 @@ pub async fn infer(
             |_| Some(messages(&format!("{SCOPE}\nPrevious output was incomplete; re-examine the photos and fill every field."), false)),
         )
         .await?;
+    // A positive scope observed on the first pass cannot be silently erased
+    // by a conflicting negative recheck. Obtain a detailed visual assessment
+    // and require human review if the two passes disagree.
+    let mut disagreement = false;
+    let mut earlier_flags = None;
+    if let Some(earlier) = candidate {
+        if earlier.scope.decision() == "Facility Issue" {
+            disagreement = true;
+            earlier_flags = earlier.assessment.map(|a| a.risk_flags);
+            if scope.decision() != "Facility Issue" {
+                scope = earlier.scope;
+            } else {
+                scope.blocked_access |= earlier.scope.blocked_access;
+            }
+        }
+    }
     let decision = scope.decision();
     eprintln!("SEEFIX screening scope={decision:?} visible_damage={} blocked_access={} other_maintenance_issue={}", scope.visible_damage, scope.blocked_access, scope.other_maintenance_issue);
     let should_analyze = decision == "Facility Issue";
@@ -316,18 +473,32 @@ pub async fn infer(
                 |_| Some(messages(RECHECK, false)),
             )
             .await?;
-        // Never erase the positively observed access obstruction during the detailed pass.
-        if scope.blocked_access {
-            result.risk_flags.blocked_access_or_exit = true;
-            result.needs_review = true;
+        if let Some(flags) = earlier_flags {
+            result.risk_flags.preserve_positive(&flags);
         }
-        if !scope.image_usable {
+        if disagreement {
             result.needs_review = true;
         }
         Some(result)
     } else {
         None
     };
+    Ok(assemble(scope, detailed))
+}
+
+fn assemble(scope: ScopeEvidence, mut detailed: Option<Assessment>) -> Value {
+    let decision = scope.decision();
+    let should_analyze = decision == "Facility Issue";
+    // Shared postprocessing preserves the exact output contract in both modes.
+    if let Some(a) = detailed.as_mut() {
+        if scope.blocked_access {
+            a.risk_flags.blocked_access_or_exit = true;
+            a.needs_review = true;
+        }
+        if !scope.image_usable {
+            a.needs_review = true;
+        }
+    }
     let assessment = detailed.map(|assessment| {
         let summary = informative_summary(&assessment.summary, &assessment.category, &assessment.observed_evidence);
         let flags = serde_json::to_value(&assessment.risk_flags).unwrap();
@@ -352,11 +523,11 @@ pub async fn infer(
             "limitations":assessment.limitation.filter(|value| !value.is_empty()).into_iter().collect::<Vec<_>>(),
         })
     });
-    Ok(json!({
+    json!({
         "analysis_status":if should_analyze {"Assessed"} else {"No Assessment"},
         "scope_validation":{"decision":decision,"should_analyze":should_analyze,"reason":scope.scope_reason,"detected_subjects":scope.detected_subjects},
         "assessment":assessment,"priority":null,"policy":null
-    }))
+    })
 }
 
 pub fn apply_policy(
