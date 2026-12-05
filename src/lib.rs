@@ -15,4 +15,5 @@ pub mod work_orders;
 pub mod draft;
 pub mod inspection;
 pub mod report_engine;
+mod report_planning;
 pub mod report_workers;

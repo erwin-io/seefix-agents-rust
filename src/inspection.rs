@@ -14,8 +14,8 @@ const RECHECK: &str = include_str!("../sql/inspection_recheck.txt");
 const COMBINED: &str = include_str!("../sql/inspection_combined.txt");
 const MULTIPLE_PHOTOS: &str = "Assess every attached photo together; the first is the primary view. A visible issue in any photo can establish a maintenance issue. Classify the most safety-relevant issue, retain all relevant risk flags, and use photo numbers when useful. Clean or unrelated photos cannot negate a visible hazard.";
 pub const VERSION: &str = "facility-inspection-v18-shared-prompt-evidence-summary";
-pub const SINGLE_PASS_VERSION: &str = "facility-inspection-v22-defect-grounded";
-pub const CONTACT_SHEET_VERSION: &str = "facility-inspection-v22-contact-sheet-defect-grounded";
+pub const SINGLE_PASS_VERSION: &str = "facility-inspection-v23-calibrated-defect-grounded";
+pub const CONTACT_SHEET_VERSION: &str = "facility-inspection-v23-contact-sheet-calibrated";
 const DISPLAY_SUMMARY_MAX_CHARS: usize = 420;
 const COMPACT_OUTPUT_TOKENS: u32 = 224;
 const COMPACT_MULTI_PHOTO_TOKENS: u32 = 256;
@@ -302,7 +302,11 @@ fn compact_schema() -> Value {
 // This is a quality gate for compact AI text, not a structural or safety
 // classifier. Unrecognized/ambiguous descriptions use visual verification.
 pub(crate) fn describes_defect(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
+    // Color contrast by itself is not evidence of a defective component.
+    let lower = text
+        .to_ascii_lowercase()
+        .replace("exposed darker material", "darker material")
+        .replace("exposed lighter material", "lighter material");
     if lower.contains("no visible damage")
         || lower.contains("no damage")
         || lower.contains("not damaged")
@@ -964,37 +968,6 @@ fn assemble(scope: ScopeEvidence, mut detailed: Option<Assessment>) -> Value {
     })
 }
 
-/// Numeric planning references are not measurements of work visible in a
-/// photograph. Unresolved serious hazards or low certainty defer estimates.
-pub(crate) fn planning_hours(a: &Value, reference: &Value) -> (Option<f64>, Option<f64>) {
-    let flags = &a["risk_flags"];
-    if matches!(a["recommended_urgency"].as_str(), Some("High" | "Critical"))
-        || a["analysis_certainty"] == "Low"
-        || a["category"] == "Other or Uncertain"
-        || [
-            "immediate_danger",
-            "structural_instability_indicator",
-            "electrical_exposure",
-            "fire_or_smoke_indicator",
-            "active_flooding",
-            "blocked_access_or_exit",
-        ]
-        .iter()
-        .any(|flag| flags[*flag] == true)
-    {
-        return (None, None);
-    }
-    match (
-        reference["DefaultMinHours"].as_f64(),
-        reference["DefaultMaxHours"].as_f64(),
-    ) {
-        (Some(min), Some(max)) if min > 0.0 && max >= min && max <= 1440.0 => {
-            (Some(min), Some(max))
-        }
-        _ => (None, None),
-    }
-}
-
 pub fn apply_policy(
     result: &mut Value,
     reference: &Value,
@@ -1086,6 +1059,11 @@ pub fn apply_policy(
             );
         }
     }
+    if category == "Structural and Surface Damage"
+        && flags["structural_instability_indicator"] == true
+    {
+        reasons.push("Possible compromised structural or railing support warrants at least High inspection priority until field verification; photographs do not establish actual instability.".into());
+    }
     if category == "Other or Uncertain" {
         review = true;
         reasons.push("Other or Uncertain always requires Maintenance Supervisor review.".into());
@@ -1117,6 +1095,32 @@ pub fn apply_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn urgency_calibration_keeps_medium_surface_damage_and_escalates_safety_hazards() {
+        let reference = json!({"DefaultUrgency":"Medium","RequiresMaintenanceReview":true});
+        let determine = |risk: Value| {
+            let mut r = json!({"assessment":{"category":"Structural and Surface Damage",
+                "recommended_urgency":"Medium","needs_review":false,"risk_flags":risk,"urgency_reasons":[]}});
+            apply_policy(&mut r, &reference, &scoring::Context::default()).unwrap();
+            r
+        };
+        let cosmetic = determine(json!({}));
+        assert_eq!(cosmetic["assessment"]["recommended_urgency"], "Medium");
+        let anchor = determine(json!({"structural_instability_indicator":true}));
+        assert_eq!(anchor["assessment"]["recommended_urgency"], "High");
+        assert_eq!(anchor["assessment"]["needs_review"], true);
+        assert!(anchor["policy"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("photographs do not establish actual instability"));
+        let severe = determine(json!({"immediate_danger":true}));
+        assert_eq!(severe["assessment"]["recommended_urgency"], "Critical");
+        assert!(!describes_defect(
+            "exposed darker material on the concrete floor"
+        ));
+        assert!(describes_defect("spalled concrete exposing reinforcement"));
+    }
 
     #[test]
     fn compact_stair_anchorage_keeps_defect_not_scene_context() {
@@ -1202,19 +1206,6 @@ mod tests {
         ] {
             assert!(describes_defect(defect), "{defect}");
         }
-    }
-
-    #[test]
-    fn planning_ranges_are_reference_based_and_deferred_for_serious_risk() {
-        let reference = json!({"DefaultMinHours":2.0,"DefaultMaxHours":8.0});
-        let mut a = json!({"category":"Structural and Surface Damage","recommended_urgency":"Medium","analysis_certainty":"Medium","risk_flags":{}});
-        assert_eq!(planning_hours(&a, &reference), (Some(2.0), Some(8.0)));
-        assert_eq!(planning_hours(&a, &Value::Null), (None, None));
-        a["risk_flags"]["structural_instability_indicator"] = json!(true);
-        assert_eq!(planning_hours(&a, &reference), (None, None));
-        a["risk_flags"] = json!({});
-        a["recommended_urgency"] = json!("Critical");
-        assert_eq!(planning_hours(&a, &reference), (None, None));
     }
 
     #[test]

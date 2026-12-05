@@ -151,15 +151,11 @@ impl EngineState {
                 verification_threshold: count(&knowledge["verification_threshold"]),
             };
             inspection::apply_policy(&mut result, &knowledge["category"], &context)?;
-            let (min_hours, max_hours) =
-                inspection::planning_hours(&result["assessment"], &knowledge["category"]);
-            result["assessment"]["estimated_min_hours"] = json!(min_hours);
-            result["assessment"]["estimated_max_hours"] = json!(max_hours);
-            result["assessment"]["duration_assumptions"] = if min_hours.is_some() {
-                json!(["Preliminary category-reference planning range only, not a photo-derived estimate. Confirm scope and actual labor after field inspection."])
-            } else {
-                json!(["Labor estimate deferred; available evidence or planning references cannot establish repair requirements. Qualified field inspection required."])
-            };
+            let planning = crate::report_planning::plan(&result["assessment"], &knowledge);
+            result["assessment"]["estimated_min_hours"] = json!(planning.labor_min);
+            result["assessment"]["estimated_max_hours"] = json!(planning.labor_max);
+            result["assessment"]["planning_estimate"] = serde_json::to_value(&planning)?;
+            result["assessment"]["duration_assumptions"] = json!([planning.note()]);
             let history = &knowledge["duration"];
             if !history.is_null() {
                 if let Some(assumptions) =
@@ -250,9 +246,10 @@ impl EngineState {
                 .fetch_all(&self.db)
                 .await?;
         }
-        let (skills, materials, duration, crew, historical): (
+        let (skills, materials, duration, crew, labor, historical): (
             Vec<Value>,
             Vec<Value>,
+            Value,
             Value,
             Value,
             Vec<Value>,
@@ -269,13 +266,28 @@ impl EngineState {
             sqlx::query_scalar(include_str!("../sql/report_crew.sql"))
                 .bind(category)
                 .fetch_one(&self.db),
+            async {
+                // Actual labor history is optional enrichment; a deployment
+                // with an older knowledge view must still produce a report.
+                match sqlx::query_scalar::<_, Value>(include_str!("../sql/report_labor.sql"))
+                    .bind(category)
+                    .fetch_one(&self.db)
+                    .await
+                {
+                    Ok(value) => Ok::<Value, sqlx::Error>(value),
+                    Err(_) => {
+                        eprintln!("SEEFIX report actual labor history unavailable; using category/inspection planning reference");
+                        Ok(Value::Null)
+                    }
+                }
+            },
             sqlx::query_scalar(include_str!("../sql/report_history_materials.sql"))
                 .bind(category)
                 .fetch_all(&self.db),
         )?;
         Ok(
             json!({"category":category_row,"skills":skills,"materials":materials,
-            "duration":history(duration),"crew":history(crew),"historical_materials":historical,
+            "duration":history(duration),"crew":history(crew),"labor":history(labor),"historical_materials":historical,
             "recurrence_count":recurrence,"is_recurring":recurrence >= settings[0],
             "recurrence_threshold":settings[0],"verification_threshold":settings[1],
             "verification_count":count(&bundle["VerificationCount"]),"duplicates":duplicates}),

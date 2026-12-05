@@ -32,12 +32,12 @@ readable evidence at lower latency. Set it back to `0` and restart the agent to
 restore two-pass visual inference (the safer draft and planning rules remain active). No completion inference, shared Ollama
 transport, model, concurrency or database schema is changed.
 
-The v22 compact fast path uses six fields (scope, category, urgency, certainty,
+The v23 compact fast path uses six fields (scope, category, urgency, certainty,
 review and up to three distinct defect findings). Each finding identifies
 the affected component/location, the observed defective condition, and
 risk codes grounded in that condition. The model is instructed to merge
 different views of the same defect, not include unaffected surrounding objects,
-and distinguish suspect instability from visible imminent danger. Rust rejects
+and distinguish superficial damage from credible damage to a safety-critical support and visible imminent danger. Rust rejects
 ungrounded/invalid evidence, removes scene-only entries without risk flags,
 deduplicates equivalent findings, and preserves valid safety flags. The same
 224-token single-photo and 256-token multi-photo output budgets remain.
@@ -75,8 +75,7 @@ incomplete detail reuses that scope and requests only the detailed
 visual pass using the same visual input, with human review. Negative, low-certainty, malformed or truncated
 responses fall back to the existing screening/detailed assessment on the distinct prepared photos. Earlier
 positive evidence and risk flags are retained for human review if a subsequent
-recheck disagrees. Fallback can take longer than the old path. The deterministic priority policy
-and category safety floors remain unchanged. Critical claims without an
+recheck disagrees. Fallback can take longer than the old path. The deterministic priority policy and category safety floors remain unchanged: ordinary surface damage can remain Medium; credible damage to protective supports warrants High inspection priority, and visible immediate danger remains Critical. Critical claims without an
 immediate-danger finding are rechecked rather than automatically downgraded.
 
 **Grounded Maintenance Request drafts:** draft generation now uses the recorded
@@ -85,10 +84,22 @@ fallback assessments, defect-like recorded observations are inspection targets,
 not repair authorizations. The draft includes specific scope, conditional
 corrective work, required capability, risk-linked safety guidance, and existing
 category/historical skills and material references. It does not add irrelevant
-visible objects or model-invented material suggestions. Hazardous/uncertain
-cases defer labor, crew and duration estimates (nullable existing DB fields);
-other cases can use valid category defaults and sufficient historical crew or
-elapsed-duration records, explicitly labeled preliminary reference ranges.
+visible objects or model-invented material suggestions. Labor and crew ranges
+are always populated for Facility Issue drafts, including regeneration:
+- For elevated/uncertain cases, reserve 4–8 person-hours and 2–3 personnel
+  as an initial inspection/coordination planning allowance ONLY. These are
+  administrative placeholders, not empirically measured estimates, repair
+  requirements, safe staffing limits or authorization to enter a hazard area.
+  Actual repair labor, qualifications, crew and duration require field review.
+- For lower-risk cases, use a valid category labor-hours range; if absent, use
+  the interquartile range of actual completed-work labor hours (3+ records).
+  Use historical crew references (2+ records) or a provisional 1–2 person
+  scheduling allowance. When no labor reference is available, reserve 2–4
+  person-hours and 1–2 personnel for initial inspection only.
+- Historical elapsed hours are used for calendar-duration references only,
+  never as labor hours. Duration may remain unknown.
+The same planning routine populates report and draft fields; the numeric
+basis and scope are in the recommendation JSON, scope of work and draft notes.
 No estimate certifies labor or repair requirements. Human routing and approval
 remain unchanged. Audit mode is `defect_grounded`; regenerated drafts also
 use the new grounding logic.
