@@ -141,8 +141,8 @@ impl EngineState {
         let mut knowledge = Value::Null;
         if let Some(category) = result["assessment"]["category"].as_str() {
             knowledge = self.knowledge(report, &bundle, category).await?;
-            // The source first applies hard floors, then the current DB reference.
-            inspection::apply_policy(&mut result, &Value::Null, &scoring::Context::default())?;
+            // Apply hard safety floors and active DB guidance in one pass so
+            // the original model urgency is preserved in the audit record.
             let context = scoring::Context {
                 recurrence_count: count(&knowledge["recurrence_count"]),
                 verification_count: count(&knowledge["verification_count"]),
@@ -151,6 +151,15 @@ impl EngineState {
                 verification_threshold: count(&knowledge["verification_threshold"]),
             };
             inspection::apply_policy(&mut result, &knowledge["category"], &context)?;
+            let (min_hours, max_hours) =
+                inspection::planning_hours(&result["assessment"], &knowledge["category"]);
+            result["assessment"]["estimated_min_hours"] = json!(min_hours);
+            result["assessment"]["estimated_max_hours"] = json!(max_hours);
+            result["assessment"]["duration_assumptions"] = if min_hours.is_some() {
+                json!(["Preliminary category-reference planning range only, not a photo-derived estimate. Confirm scope and actual labor after field inspection."])
+            } else {
+                json!(["Labor estimate deferred; available evidence or planning references cannot establish repair requirements. Qualified field inspection required."])
+            };
             let history = &knowledge["duration"];
             if !history.is_null() {
                 if let Some(assumptions) =

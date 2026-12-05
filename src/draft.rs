@@ -1,48 +1,26 @@
 use crate::{
-    model_json,
-    ollama::ChatRequest,
+    inspection,
     report_engine::{EngineState, Result},
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{json, Value};
 use sqlx::Row;
 use std::collections::HashSet;
 use uuid::Uuid;
 
-const VERSION: &str = "maintenance-request-v2-maintenance-office";
+const VERSION: &str = "maintenance-request-v3-defect-grounded";
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Serialize)]
 struct Draft {
     required_service: String,
     required_capability: String,
     scope_of_work: String,
     safety_requirements: Option<String>,
-    estimated_manpower_min: i32,
-    estimated_manpower_max: i32,
-    estimated_duration_days_min: f64,
-    estimated_duration_days_max: f64,
-    #[serde(default)]
+    estimated_manpower_min: Option<i32>,
+    estimated_manpower_max: Option<i32>,
+    estimated_duration_days_min: Option<f64>,
+    estimated_duration_days_max: Option<f64>,
     additional_preliminary_materials: Vec<String>,
-}
-
-impl Draft {
-    fn valid(&self) -> bool {
-        let length = |text: &str, min, max| (min..=max).contains(&text.chars().count());
-        length(&self.required_service, 5, 700)
-            && length(&self.required_capability, 5, 700)
-            && length(&self.scope_of_work, 10, 1800)
-            && self
-                .safety_requirements
-                .as_ref()
-                .is_none_or(|s| length(s, 0, 1200))
-            && (1..=100).contains(&self.estimated_manpower_min)
-            && (self.estimated_manpower_min..=100).contains(&self.estimated_manpower_max)
-            && self.estimated_duration_days_min > 0.0
-            && (self.estimated_duration_days_min..=365.0)
-                .contains(&self.estimated_duration_days_max)
-            && self.additional_preliminary_materials.len() <= 8
-    }
 }
 
 fn items(value: &Value) -> impl Iterator<Item = &Value> {
@@ -142,49 +120,12 @@ pub async fn generate(
             )
         })
         .collect();
-    let category_reference = keys(
-        reference,
-        &[
-            ("id", "Id"),
-            ("code", "Code"),
-            ("name", "Name"),
-            ("description", "Description"),
-            ("default_urgency", "DefaultUrgency"),
-            ("urgency_guidance", "UrgencyGuidance"),
-            ("default_min_hours", "DefaultMinHours"),
-            ("default_max_hours", "DefaultMaxHours"),
-            ("default_required_service", "DefaultRequiredService"),
-            ("default_required_capability", "DefaultRequiredCapability"),
-            ("safety_guidance", "SafetyGuidance"),
-            ("preferred_trade", "PreferredTrade"),
-            ("requires_maintenance_review", "RequiresMaintenanceReview"),
-        ],
-    );
-    let bounded = json!({
-        "assessment":{"category":category,"summary":a["summary"],"observedEvidence":a["observed_evidence"],"riskFlags":a["risk_flags"],
-            "estimatedMinHours":a["estimated_min_hours"],"estimatedMaxHours":a["estimated_max_hours"],"effectiveUrgency":policy["effective_urgency"]},
-        "categoryReference":category_reference,"requiredSkills":skills,"categoryMaterials":materials,
-        "historicalDuration":duration,"historicalManpower":crew,"historicalMaterials":historical.iter().take(10).collect::<Vec<_>>(),
-        "recurrenceCount":knowledge["recurrence_count"],"verificationCount":knowledge["verification_count"]
-    });
-    let prompt = format!("Prepare a concise preliminary Maintenance Request draft from this bounded SEEFIX context.\nDo not change category/urgency, do not decide INTERNAL versus PROCUREMENT routing, and do not make worker/team/provider decisions.\n\n{}", serde_json::to_string_pretty(&bounded)?);
-    let response = engine.ollama.corrective_chat(ChatRequest {
-        messages:json!([{"role":"system","content":include_str!("../sql/draft_system.txt")},{"role":"user","content":prompt}]),
-        schema:serde_json::from_str(include_str!("../sql/draft_schema.json"))?,
-        context:engine.context,tokens:engine.tokens,keep_alive:&engine.keep_alive,
-    }, |raw| model_json::parse::<Draft>(raw).filter(Draft::valid)).await;
-    let model_id = response.as_ref().ok().map(|_| engine.ollama.model.as_str());
-    let guidance = reference["SafetyGuidance"]
-        .as_str()
-        .filter(|s| !s.is_empty());
-    let mut draft = response.unwrap_or_else(|_| fallback(a, category, reference, &duration, &crew));
-    if draft
-        .safety_requirements
-        .as_deref()
-        .is_none_or(str::is_empty)
-    {
-        draft.safety_requirements = guidance.map(str::to_owned);
-    }
+    // The image model has already supplied the observations. Build the
+    // draft from those findings instead of asking a text-only model to
+    // reinterpret the scene and invent additional repairs or estimates.
+    let draft = grounded_draft(a, category, reference, &duration, &crew);
+    let model_id = result["model_id"].as_str();
+    eprintln!("SEEFIX report draft report_id={report} generation_mode=defect_grounded");
     let mut notes = Vec::new();
     let names: Vec<_> = materials
         .iter()
@@ -199,21 +140,26 @@ pub async fn generate(
             draft.additional_preliminary_materials.join(", ")
         ));
     }
+    notes.push("Labor, crew and schedule are preliminary planning references only; unknown values require field inspection and must not be treated as commitments.".to_owned());
     notes.push("Final material specification and quantity remain subject to qualified field inspection and Maintenance Office/Procurement confirmation.".to_owned());
     let extras = &draft.additional_preliminary_materials;
     let mut payload = serde_json::to_value(&draft)?;
     payload["category"] = json!(category);
     payload["urgency"] = policy["effective_urgency"].clone();
-    payload["min_hours"] = a["estimated_min_hours"].clone();
-    payload["max_hours"] = a["estimated_max_hours"].clone();
+    let (min_hours, max_hours) = inspection::planning_hours(a, reference);
+    payload["min_hours"] = json!(min_hours);
+    payload["max_hours"] = json!(max_hours);
     payload["material_notes"] = json!(notes.join(" "));
     payload["prompt_version"] = json!(VERSION);
     payload["model_id"] = json!(model_id);
     payload["recommendation"] = json!({
-        "generationMode":if model_id.is_some() {"qwen"} else {"deterministic_fallback"},
+        "generationMode":"defect_grounded","sourceModelId":model_id,
         "sourceAssessmentPromptVersion":result["prompt_version"],"maintenanceRequestPromptVersion":VERSION,
         "rawUrgency":policy["raw_urgency"],"effectiveUrgency":policy["effective_urgency"],
-        "policyReason":policy["reason"],"visibleEvidence":a["observed_evidence"],"riskFlags":a["risk_flags"]
+        "policyReason":policy["reason"],"visibleEvidence":defect_observations(a),"defectFindings":a["defect_findings"],"riskFlags":a["risk_flags"],
+        "laborEstimateBasis":if min_hours.is_some() {"category_reference_only"} else {"deferred_pending_field_inspection"},
+        "manpowerEstimateBasis":if draft.estimated_manpower_min.is_some() {"category_completed_work_history"} else {"deferred_pending_field_inspection"},
+        "durationEstimateBasis":if draft.estimated_duration_days_min.is_some() {"category_completed_work_elapsed_history"} else {"deferred_pending_field_inspection"}
     });
     payload["knowledge"] = json!({
         "policyVersion":policy["policy_version"],
@@ -330,48 +276,197 @@ fn saved_json(
     )
 }
 
-fn fallback(a: &Value, category: &str, reference: &Value, duration: &Value, crew: &Value) -> Draft {
-    let category = category.to_lowercase();
+/// AI-derived findings are used as inspection targets, never as authorization
+/// for repair of every item in the photograph. Older persisted assessments
+/// may have free-text evidence; retain only defect-like observations and ask
+/// staff to confirm them before corrective work.
+fn defect_observations(a: &Value) -> Vec<String> {
+    let mut facts = Vec::new();
+    if let Some(findings) = a["defect_findings"].as_array() {
+        for finding in findings {
+            if let (Some(part), Some(condition)) =
+                (finding["component"].as_str(), finding["condition"].as_str())
+            {
+                if inspection::describes_defect(condition) {
+                    facts.push(format!(
+                        "{}: {}",
+                        part.trim(),
+                        condition.trim().trim_end_matches('.')
+                    ));
+                }
+            }
+        }
+    } else {
+        for observation in items(&a["observed_evidence"]).filter_map(Value::as_str) {
+            if inspection::describes_defect(observation) {
+                facts.push(observation.trim().trim_end_matches('.').to_owned());
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    facts.retain(|fact| !fact.is_empty() && seen.insert(fact.to_lowercase()));
+    facts.truncate(4);
+    facts
+}
+
+fn grounded_draft(
+    a: &Value,
+    category: &str,
+    reference: &Value,
+    duration: &Value,
+    crew: &Value,
+) -> Draft {
     let text = |field: &str| {
         reference[field]
             .as_str()
-            .filter(|value| !value.is_empty())
+            .filter(|value| !value.trim().is_empty())
             .map(str::to_owned)
     };
-    let mut safety =
-        vec!["Use qualified personnel and verify field conditions before corrective work."];
+    let facts = defect_observations(a);
+    let primary = facts.first().map(String::as_str);
+    let mut safety = vec!["Maintenance Office must confirm the defect and establish appropriate safety controls before corrective work."];
     let flags = &a["risk_flags"];
-    if flags["electrical_exposure"] == true || flags["fire_or_smoke_indicator"] == true {
-        safety.push("Isolate electrical/fire hazards using approved site procedures before contact or repair.");
+    if flags["immediate_danger"] == true {
+        safety.push("Restrict access to the affected area promptly and arrange qualified inspection; follow campus emergency procedures if necessary.");
     }
-    for (flag, instruction) in [
-        ("structural_instability_indicator","Restrict access and obtain qualified structural assessment before work that could affect stability."),
-        ("active_flooding","Control water source and prevent electrical contact with wet areas before repair."),
-        ("blocked_access_or_exit","Maintain safe access/egress and establish temporary controls while correcting the obstruction."),
-    ] { if flags[flag] == true { safety.push(instruction); } }
-    let (min_crew, max_crew) = crew["median_actual_crew_size"]
-        .as_f64()
-        .map_or((1, 2), |value| {
-            let median = (value.round_ties_even() as i32).clamp(1, i32::MAX - 1);
-            ((median - 1).max(1), median + 1)
-        });
-    let hours_min = (a["estimated_min_hours"].as_f64().unwrap_or(2.0) / 8.0).max(0.25);
-    let hours_max = a["estimated_max_hours"].as_f64().unwrap_or(2.0) / 8.0;
-    let historical = duration["median_hours"]
-        .as_f64()
-        .filter(|_| duration["sample_count"].as_i64().unwrap_or_default() >= 2)
-        .map(|hours| (hours / 8.0).max(0.25));
-    let (min, max) = historical.map_or((hours_min, hours_max.max(hours_min)), |days| {
-        (hours_min.min(days), hours_max.max(days))
-    });
+    if flags["electrical_exposure"] == true || flags["fire_or_smoke_indicator"] == true {
+        safety.push("Isolate electrical or fire hazards using approved site procedures; only qualified personnel may perform the work.");
+    }
+    if flags["structural_instability_indicator"] == true {
+        safety.push("Restrict access and obtain qualified structural assessment of affected supports before repair or reopening.");
+    }
+    if flags["active_flooding"] == true {
+        safety.push("Control the water hazard and prevent electrical contact with wet areas using approved site procedures.");
+    }
+    if flags["blocked_access_or_exit"] == true {
+        safety.push(
+            "Provide safe alternate access and egress and verify the route before reopening.",
+        );
+    }
+    if flags["public_access_exposure"] == true {
+        safety.push(
+            "Protect pedestrians from the affected area during inspection and corrective work.",
+        );
+    }
+    let mut safety = safety.join(" ");
+    if let Some(guidance) = text("SafetyGuidance") {
+        if safety.chars().count() + guidance.chars().count() < 1100 {
+            safety.push_str(" Category guidance: ");
+            safety.push_str(&guidance);
+        }
+    }
+    let (hours_min, hours_max) = inspection::planning_hours(a, reference);
+    // Category-level elapsed history is not direct labor hours. Allow a
+    // planning crew range only with multiple matching completed records and
+    // no unresolved serious hazard; duration stays unknown until scheduling.
+    let (min_crew, max_crew) = if hours_min.is_some()
+        && hours_max.is_some()
+        && crew["sample_count"].as_i64().unwrap_or_default() >= 2
+    {
+        match (
+            crew["median_actual_crew_size"].as_f64(),
+            crew["average_actual_crew_size"].as_f64(),
+        ) {
+            (Some(median), Some(avg))
+                if (1.0..=100.0).contains(&median) && (1.0..=100.0).contains(&avg) =>
+            {
+                (
+                    Some(median.min(avg).floor() as i32),
+                    Some(median.max(avg).ceil() as i32),
+                )
+            }
+            _ => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+    let history =
+        if hours_min.is_some() && duration["sample_count"].as_i64().unwrap_or_default() >= 2 {
+            match (
+                duration["median_hours"].as_f64(),
+                duration["average_hours"].as_f64(),
+            ) {
+                (Some(m), Some(avg)) if m > 0.0 && avg > 0.0 && m.max(avg) <= 365.0 * 24.0 => (
+                    Some((m.min(avg) / 24.0 * 100.0).floor().max(1.0) / 100.0),
+                    Some((m.max(avg) / 24.0 * 100.0).ceil() / 100.0),
+                ),
+                _ => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+    let scope = if facts.is_empty() {
+        "Inspect the reported facility concern and establish a verified defect scope before proposing repair. No specific component is confirmed for repair by the available observations.".to_owned()
+    } else {
+        format!("Inspect and confirm these reported visible defects: {}. Determine the extent and affected components on site, then perform only Maintenance Office-approved corrective work. Do not include surrounding intact items. Document actual work and verify the condition before closure.", facts.join("; "))
+    };
     Draft {
-        required_service: text("DefaultRequiredService").unwrap_or_else(||format!("Inspection and corrective maintenance for the reported {category} condition.")),
-        required_capability: text("DefaultRequiredCapability").unwrap_or_else(||format!("Qualified facility maintenance capability appropriate for {category}, including safe inspection and corrective work.")),
-        scope_of_work:format!("Inspect and verify the reported visible condition: {} Make the area safe as required, perform corrective maintenance within the Maintenance Office-reviewed scope, and document the completed work and materials actually used.",a["summary"].as_str().unwrap_or_default()),
-        safety_requirements:Some(text("SafetyGuidance").unwrap_or_else(||safety.join(" "))),
-        estimated_manpower_min:min_crew,estimated_manpower_max:max_crew,
-        estimated_duration_days_min:(min*100.0).round_ties_even()/100.0,
-        estimated_duration_days_max:(max*100.0).round_ties_even()/100.0,
-        additional_preliminary_materials:vec![],
+        required_service: primary.map(|fact|format!("Inspection and corrective maintenance of reported defect — {fact}.")).unwrap_or_else(||format!("Qualified inspection of reported {category} concern; confirm corrective scope.")),
+        required_capability: text("DefaultRequiredCapability").unwrap_or_else(||format!("Qualified maintenance capability for {category}, including inspection and authorized corrective work.")),
+        scope_of_work: scope,
+        safety_requirements: Some(safety),
+        estimated_manpower_min: min_crew,
+        estimated_manpower_max: max_crew,
+        estimated_duration_days_min: history.0,
+        estimated_duration_days_max: history.1,
+        additional_preliminary_materials: vec![],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stair_anchorage_draft_only_repairs_verified_damage_and_defers_estimates() {
+        let a = json!({
+            "category":"Structural and Surface Damage","recommended_urgency":"High","analysis_certainty":"Medium",
+            "risk_flags":{"structural_instability_indicator":true,"public_access_exposure":true},
+            "summary":"Concrete damage, blue tank visible and wire fence.",
+            "observed_evidence":["Concrete at stair railing post is cracked.","Blue pipe visible."],
+            "defect_findings":[{"component":"concrete at stair railing post base","condition":"cracked and separated"}]
+        });
+        let reference = json!({"DefaultMinHours":1.0,"DefaultMaxHours":1.0,"SafetyGuidance":"Do not certify engineering compliance."});
+        let history = json!({"sample_count":8,"median_hours":1.0,"average_hours":1.0});
+        let crew =
+            json!({"sample_count":8,"median_actual_crew_size":4.0,"average_actual_crew_size":4.0});
+        let draft = grounded_draft(
+            &a,
+            "Structural and Surface Damage",
+            &reference,
+            &history,
+            &crew,
+        );
+        assert!(draft.required_service.contains("railing post base"));
+        assert!(draft.scope_of_work.contains("cracked and separated"));
+        assert!(!draft.scope_of_work.contains("pipe"));
+        assert!(!draft.scope_of_work.contains("tank"));
+        assert!(!draft.scope_of_work.contains("fence"));
+        assert!(draft
+            .safety_requirements
+            .unwrap()
+            .contains("qualified structural assessment"));
+        assert_eq!(draft.estimated_manpower_min, None);
+        assert_eq!(draft.estimated_duration_days_min, None);
+        assert_eq!(inspection::planning_hours(&a, &reference), (None, None));
+    }
+
+    #[test]
+    fn old_assessment_draft_ignores_incidental_objects_and_invented_hours() {
+        let a = json!({"category":"Structural and Surface Damage","recommended_urgency":"Medium","analysis_certainty":"Medium",
+            "observed_evidence":["Chipped concrete at stair edge.","Blue cylindrical pipe visible.","Metal fencing visible."],
+            "estimated_min_hours":1.0,"estimated_max_hours":1.0,"risk_flags":{}});
+        let draft = grounded_draft(
+            &a,
+            "Structural and Surface Damage",
+            &Value::Null,
+            &Value::Null,
+            &Value::Null,
+        );
+        assert!(draft.scope_of_work.contains("Chipped concrete"));
+        assert!(!draft.scope_of_work.contains("pipe"));
+        assert!(!draft.scope_of_work.contains("fencing"));
+        assert_eq!(draft.estimated_manpower_min, None);
+        assert_eq!(inspection::planning_hours(&a, &Value::Null), (None, None));
     }
 }

@@ -176,8 +176,7 @@ fn assessment_fixture() -> Value {
 fn combined_fixture() -> Value {
     json!({
         "s":"damage","c":"structural","u":"High","q":"Medium","v":false,
-        "r":["instability","blocked"],"t":"stairway",
-        "e":["Rubble covers the stairway","Cracked wall beside the stairs"],"h":[2,4]
+        "e":[{"p":"stairway","d":"covered by rubble","r":["blocked"]},{"p":"wall beside stairs","d":"cracked wall","r":["instability"]}]
     })
 }
 
@@ -198,10 +197,10 @@ async fn reporter_fast_path_sends_each_photo_once_and_treats_caption_as_data() {
             assert_eq!(body["options"]["num_predict"], 256);
             assert_eq!(
                 body["format"]["required"],
-                json!(["s", "c", "u", "q", "v", "r", "t", "e", "h"])
+                json!(["s", "c", "u", "q", "v", "e"])
             );
             assert_eq!(
-                body["format"]["properties"]["r"]["items"]["enum"]
+                body["format"]["properties"]["e"]["items"]["properties"]["r"]["items"]["enum"]
                     .as_array()
                     .unwrap()
                     .len(),
@@ -246,7 +245,7 @@ async fn reporter_fast_path_sends_each_photo_once_and_treats_caption_as_data() {
         true
     );
     assert_eq!(result["assessment"]["needs_review"], true);
-    assert_eq!(result["assessment"]["summary"],"Visible evidence: Rubble covers the stairway. Additional visible evidence: Cracked wall beside the stairs.");
+    assert_eq!(result["assessment"]["summary"],"Visible defect: stairway: covered by rubble. Additional visible evidence: wall beside stairs: cracked wall. Possible support or structural instability requires qualified on-site inspection.");
 }
 
 #[tokio::test]
@@ -312,20 +311,29 @@ async fn reporter_contact_sheet_negative_uses_all_distinct_photos_for_verificati
     use std::sync::atomic::{AtomicUsize, Ordering};
     let calls = Arc::new(AtomicUsize::new(0));
     let received = calls.clone();
-    let mock = Router::new().route("/api/chat", post(move |Json(body): Json<Value>| async move {
-        let reply = match received.fetch_add(1, Ordering::SeqCst) {
-            0 => {
-                assert_eq!(body["messages"][1]["images"], json!(["contact-sheet-fixture"]));
-                json!({"s":"normal","c":"none","u":"Low","q":"High","v":false,"r":[],"t":"stairway","e":["No obvious damage"],"h":[0,0]})
-            }
-            1 => {
-                assert_eq!(body["messages"][1]["images"], json!(["photo1","photo2","photo3"]));
-                scope_fixture(true, true, false, false)
-            }
-            _ => panic!("unexpected extra inference"),
-        };
-        Json(json!({"message":{"content":reply.to_string()},"done_reason":"stop"}))
-    }));
+    let mock = Router::new().route(
+        "/api/chat",
+        post(move |Json(body): Json<Value>| async move {
+            let reply = match received.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    assert_eq!(
+                        body["messages"][1]["images"],
+                        json!(["contact-sheet-fixture"])
+                    );
+                    json!({"s":"normal","c":"none","u":"Low","q":"High","v":false,"e":[]})
+                }
+                1 => {
+                    assert_eq!(
+                        body["messages"][1]["images"],
+                        json!(["photo1", "photo2", "photo3"])
+                    );
+                    scope_fixture(true, true, false, false)
+                }
+                _ => panic!("unexpected extra inference"),
+            };
+            Json(json!({"message":{"content":reply.to_string()},"done_reason":"stop"}))
+        }),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
@@ -369,7 +377,7 @@ async fn reporter_contact_sheet_incomplete_detail_reuses_scope_and_overview() {
             let reply = match received.fetch_add(1, Ordering::SeqCst) {
                 0 => {
                     let mut c = combined_fixture();
-                    c.as_object_mut().unwrap().remove("h");
+                    c.as_object_mut().unwrap().remove("v");
                     c
                 }
                 1 => assessment_fixture(),
@@ -411,13 +419,13 @@ async fn reporter_fast_path_rechecks_negative_invalid_and_uncertain_results() {
     use axum::{routing::post, Json, Router};
     use std::sync::atomic::{AtomicUsize, Ordering};
     let mut incomplete = combined_fixture();
-    incomplete.as_object_mut().unwrap().remove("r");
+    incomplete.as_object_mut().unwrap().remove("v");
     let mut uncertain = combined_fixture();
     uncertain["q"] = json!("Low");
     let mut clipped = combined_fixture();
     clipped["e"] = json!(["Damage on the"]);
-    let mut invalid_hours = combined_fixture();
-    invalid_hours["h"] = json!([8, 2]);
+    let mut unsupported_critical = combined_fixture();
+    unsupported_critical["u"] = json!("Critical");
     for (first, expected_calls) in [
         (
             json!({"s":"unrelated","q":"High","e":["No facility visible"]}),
@@ -427,7 +435,7 @@ async fn reporter_fast_path_rechecks_negative_invalid_and_uncertain_results() {
         (incomplete, 2),
         (uncertain, 3),
         (clipped, 3),
-        (invalid_hours, 2),
+        (unsupported_critical, 2),
     ] {
         let calls = Arc::new(AtomicUsize::new(0));
         let received = calls.clone();
@@ -529,7 +537,7 @@ async fn reporter_fast_path_rechecks_negative_photo_despite_misleading_caption()
             assert_eq!(body["messages"][1]["images"], json!(["normal-photo"]));
             let negative = scope_fixture(true, true, false, false);
             let reply = match received.fetch_add(1, Ordering::SeqCst) {
-                0 => json!({"s":"normal","c":"none","u":"Low","q":"High","v":false,"r":[],"t":"stairway","e":["Stairs are unobstructed"],"h":[0,0]}),
+                0 => json!({"s":"normal","c":"none","u":"Low","q":"High","v":false,"e":[]}),
                 1 => negative,
                 _ => panic!("negative report must not invent an assessment"),
             };
@@ -574,7 +582,7 @@ async fn reporter_fast_path_preserves_positive_evidence_on_conflicting_recheck()
                 0 => {
                     let mut c = combined_fixture();
                     c["q"] = json!("Low");
-                    c["r"] = json!(["danger", "instability", "blocked"]);
+                    c["e"][0]["r"] = json!(["danger", "blocked"]);
                     c
                 }
                 1 => scope_fixture(false, true, false, false),

@@ -14,8 +14,8 @@ const RECHECK: &str = include_str!("../sql/inspection_recheck.txt");
 const COMBINED: &str = include_str!("../sql/inspection_combined.txt");
 const MULTIPLE_PHOTOS: &str = "Assess every attached photo together; the first is the primary view. A visible issue in any photo can establish a maintenance issue. Classify the most safety-relevant issue, retain all relevant risk flags, and use photo numbers when useful. Clean or unrelated photos cannot negate a visible hazard.";
 pub const VERSION: &str = "facility-inspection-v18-shared-prompt-evidence-summary";
-pub const SINGLE_PASS_VERSION: &str = "facility-inspection-v20-compact-visual-evidence";
-pub const CONTACT_SHEET_VERSION: &str = "facility-inspection-v21-numbered-contact-sheet";
+pub const SINGLE_PASS_VERSION: &str = "facility-inspection-v22-defect-grounded";
+pub const CONTACT_SHEET_VERSION: &str = "facility-inspection-v22-contact-sheet-defect-grounded";
 const DISPLAY_SUMMARY_MAX_CHARS: usize = 420;
 const COMPACT_OUTPUT_TOKENS: u32 = 224;
 const COMPACT_MULTI_PHOTO_TOKENS: u32 = 256;
@@ -72,9 +72,11 @@ struct Assessment {
     analysis_certainty: String,
     needs_review: bool,
     limitation: Option<String>,
+    #[serde(skip)]
+    defect_findings: Option<Vec<DefectFinding>>,
 }
 
-#[derive(Default, Deserialize, serde::Serialize)]
+#[derive(Clone, Default, Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 struct Flags {
     immediate_danger: bool,
@@ -242,8 +244,9 @@ impl Assessment {
             && (1..=4).contains(&self.observed_evidence.len())
             && self.possible_causes.len() <= 2
             && within(&self.urgency_reason, 3, 240)
-            && (0.25..=720.0).contains(&self.estimated_min_hours)
-            && (self.estimated_min_hours..=1440.0).contains(&self.estimated_max_hours)
+            && (self.defect_findings.is_some()
+                || ((0.25..=720.0).contains(&self.estimated_min_hours)
+                    && (self.estimated_min_hours..=1440.0).contains(&self.estimated_max_hours)))
             && matches!(self.analysis_certainty.as_str(), "Low" | "Medium" | "High")
             && self
                 .limitation
@@ -267,6 +270,13 @@ fn floor(category: &str) -> Option<Urgency> {
 // A short flat schema avoids asking the 2B model to generate nested scope,
 // duplicate prose, and seven verbose boolean keys. Rust expands all existing
 // fields deterministically; the actual photo remains the source of evidence.
+#[derive(Clone, serde::Serialize)]
+struct DefectFinding {
+    component: String,
+    condition: String,
+    risk_flags: Flags,
+}
+
 fn compact_schema() -> Value {
     json!({
         "type":"object","additionalProperties":false,
@@ -276,13 +286,181 @@ fn compact_schema() -> Value {
             "u":{"type":"string","enum":["Low","Medium","High","Critical"]},
             "q":{"type":"string","enum":["Low","Medium","High"]},
             "v":{"type":"boolean"},
-            "r":{"type":"array","items":{"type":"string","enum":["danger","electrical","fire","instability","flood","blocked","public"]},"maxItems":7},
-            "t":{"type":"string","maxLength":60},
-            "e":{"type":"array","items":{"type":"string","maxLength":100},"minItems":1,"maxItems":3},
-            "h":{"type":"array","items":{"type":"number","minimum":0,"maximum":1440},"minItems":2,"maxItems":2}
+            "e":{"type":"array","minItems":0,"maxItems":3,"items":{
+                "type":"object","additionalProperties":false,
+                "properties":{
+                    "p":{"type":"string","maxLength":75},
+                    "d":{"type":"string","maxLength":100},
+                    "r":{"type":"array","items":{"type":"string","enum":["danger","electrical","fire","instability","flood","blocked","public"]},"maxItems":7}
+                },"required":["p","d","r"]
+            }}
         },
-        "required":["s","c","u","q","v","r","t","e","h"]
+        "required":["s","c","u","q","v","e"]
     })
+}
+
+// This is a quality gate for compact AI text, not a structural or safety
+// classifier. Unrecognized/ambiguous descriptions use visual verification.
+pub(crate) fn describes_defect(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("no visible damage")
+        || lower.contains("no damage")
+        || lower.contains("not damaged")
+        || lower.contains("undamaged")
+        || lower.contains("no visible defect")
+        || lower.contains("no defect")
+        || lower.contains("no visible crack")
+        || lower.contains("no cracks")
+        || lower.contains("no signs of damage")
+        || lower.starts_with("intact ")
+        || lower.starts_with("visible beside")
+        || lower.starts_with("visible near")
+        || lower.starts_with("seen beside")
+        || lower.starts_with("seen near")
+    {
+        return false;
+    }
+    let stems = [
+        "crack",
+        "broken",
+        "break",
+        "chip",
+        "separat",
+        "fractur",
+        "spall",
+        "loose",
+        "detach",
+        "expos",
+        "corrod",
+        "rust",
+        "block",
+        "obstruct",
+        "leak",
+        "drip",
+        "pool",
+        "flood",
+        "burn",
+        "smoke",
+        "fire",
+        "debris",
+        "rubble",
+        "missing",
+        "uneven",
+        "worn",
+        "wear",
+        "peel",
+        "flak",
+        "stain",
+        "bent",
+        "deform",
+        "collapse",
+        "damag",
+        "mold",
+        "mould",
+        "waste",
+        "trash",
+        "spill",
+        "overflow",
+        "hole",
+        "gap",
+        "sharp",
+        "trip",
+        "fall",
+        "slick",
+        "slip",
+        "wet",
+        "sag",
+        "shift",
+        "splinter",
+        "rott",
+        "displac",
+        "fray",
+        "deteriorat",
+        "clog",
+        "defect",
+        "erosion",
+        "pest",
+        "infest",
+        "contamin",
+        "litter",
+        "discolor",
+        "shatter",
+        "torn",
+        "buckl",
+        "bulg",
+        "damp",
+        "fung",
+        "pothole",
+        "sparking",
+        "scorch",
+        "charred",
+        "standing water",
+        "open wiring",
+        "unsecured",
+        "unprotected",
+        "missing cover",
+        "bare wire",
+        "unstable",
+        "tilt",
+        "sink",
+        "sunken",
+        "warped",
+        "bubbl",
+        "puncture",
+        "ruptur",
+        "jammed",
+        "stuck",
+        "failed",
+        "out of order",
+    ];
+    lower.split(|c: char| !c.is_alphanumeric()).any(|word| {
+        stems
+            .iter()
+            .any(|stem| !stem.contains(' ') && word.starts_with(stem))
+    }) || stems
+        .iter()
+        .any(|stem| stem.contains(' ') && lower.contains(stem))
+}
+
+fn finding_text(finding: &DefectFinding) -> String {
+    format!("{}: {}", finding.component, finding.condition)
+}
+
+fn parse_findings(entries: &[Value]) -> Option<Vec<DefectFinding>> {
+    if !(1..=3).contains(&entries.len()) {
+        return None;
+    }
+    let mut findings: Vec<DefectFinding> = Vec::new();
+    for entry in entries {
+        let obj = entry.as_object()?;
+        if obj.len() != 3 || !["p", "d", "r"].iter().all(|key| obj.contains_key(*key)) {
+            return None;
+        }
+        let component = observation(&entry["p"]).filter(|s| within(s, 2, 75))?;
+        let condition = observation(&entry["d"])?;
+        let risk_flags = compact_flags(&entry["r"])?;
+        if !describes_defect(&condition) {
+            // A scene-only object is not a repair target; a claimed risk on
+            // such an object is ambiguous and must be visually rechecked.
+            if entry["r"].as_array()?.is_empty() {
+                continue;
+            }
+            return None;
+        }
+        if let Some(existing) = findings.iter_mut().find(|f| {
+            comparison_words(&f.component) == comparison_words(&component)
+                && comparison_words(&f.condition) == comparison_words(&condition)
+        }) {
+            existing.risk_flags.preserve_positive(&risk_flags);
+        } else {
+            findings.push(DefectFinding {
+                component,
+                condition,
+                risk_flags,
+            });
+        }
+    }
+    (!findings.is_empty()).then_some(findings)
 }
 
 fn compact_category(code: &str) -> Option<&'static str> {
@@ -326,7 +504,7 @@ fn observation(value: &Value) -> Option<String> {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    if !within(&text, 5, 100) || text.ends_with("...") || text.ends_with('…') {
+    if !within(&text, 2, 100) || text.ends_with("...") || text.ends_with('…') {
         return None;
     }
     let text = text.trim_end_matches(['.', ',', ';', ':', '!', '?']).trim();
@@ -386,50 +564,42 @@ fn compact_candidate(response: &Value) -> std::result::Result<CompactCandidate, 
         .as_str()
         .filter(|q| matches!(*q, "Low" | "Medium" | "High"))
         .ok_or("invalid_certainty")?;
-    let entries = value["e"]
-        .as_array()
-        .filter(|e| (1..=3).contains(&e.len()))
-        .ok_or("invalid_evidence")?;
-    let evidence: Vec<String> = entries
-        .iter()
-        .map(observation)
-        .collect::<Option<_>>()
-        .ok_or("incomplete_evidence")?;
-    let subject = value["t"]
-        .as_str()
-        .map(str::trim)
-        .filter(|t| within(t, 1, 60))
-        .ok_or("invalid_subject")?;
-    let prior_flags = compact_flags(&value["r"]);
+    let entries = value["e"].as_array().ok_or("invalid_evidence")?;
+    let findings = parse_findings(entries).ok_or("incomplete_or_ungrounded_evidence")?;
+    let mut flags = Flags::default();
+    for finding in &findings {
+        flags.preserve_positive(&finding.risk_flags);
+    }
+    let evidence: Vec<_> = findings.iter().map(finding_text).collect();
     let scope = ScopeEvidence {
-        detected_subjects: vec![subject.to_owned()],
+        detected_subjects: findings.iter().map(|f| f.component.clone()).collect(),
         facility_visible: true,
         image_usable: true,
         visible_damage: s == "damage",
-        blocked_access: s == "blocked"
-            || prior_flags
-                .as_ref()
-                .is_some_and(|f| f.blocked_access_or_exit),
+        blocked_access: s == "blocked" || flags.blocked_access_or_exit,
         other_maintenance_issue: s == "other",
         scope_reason: format!("Visible evidence: {}.", evidence[0]),
     };
     let scope_confident = confidence != "Low";
+    let prior_flags = Some(flags.clone());
     let assessment = (|| {
-        // Unknown fields, missing risk list, unsupported category or invalid
-        // preliminary repair range require the existing detailed visual pass.
-        let fields = ["s", "c", "u", "q", "v", "r", "t", "e", "h"];
+        let fields = ["s", "c", "u", "q", "v", "e"];
         if obj.len() != fields.len() || fields.iter().any(|key| !obj.contains_key(*key)) {
             return None;
         }
         let category = compact_category(value["c"].as_str()?)?;
         let urgency = serde_json::from_value::<Urgency>(value["u"].clone()).ok()?;
         let review = value["v"].as_bool()?;
-        let flags = compact_flags(&value["r"])?;
-        let hours = value["h"].as_array()?;
-        if hours.len() != 2 {
+        // Critical without an immediate-danger finding requires recheck,
+        // never an automatic downgrade. Hard policy still preserves flags.
+        if urgency == Urgency::Critical && !flags.immediate_danger {
             return None;
         }
-        let summary = format!("Visible evidence: {}.", evidence[0]);
+        let summary = format!("Visible defect: {}.", evidence[0]);
+        let serious = flags.immediate_danger
+            || flags.structural_instability_indicator
+            || flags.electrical_exposure
+            || flags.fire_or_smoke_indicator;
         let a = Assessment {
             category: category.to_owned(),
             summary,
@@ -437,12 +607,15 @@ fn compact_candidate(response: &Value) -> std::result::Result<CompactCandidate, 
             possible_causes: vec![],
             risk_flags: flags,
             recommended_urgency: urgency,
-            urgency_reason: format!("Preliminary {:?} urgency based on visible damage and hazards; maintenance review is required.", urgency),
-            estimated_min_hours: hours[0].as_f64()?,
-            estimated_max_hours: hours[1].as_f64()?,
-            analysis_certainty: confidence.to_owned(),
-            needs_review: review || category == "Other or Uncertain",
-            limitation: Some("Photo-based preliminary assessment only; verify hidden conditions and repair requirements on site.".to_owned()),
+            urgency_reason: format!("Preliminary {:?} urgency based on the recorded visible defects; severity requires field verification.", urgency),
+            // The model no longer guesses repair hours. Assemble emits null and
+            // the engine can apply auditable category-reference planning ranges.
+            estimated_min_hours: 0.0,
+            estimated_max_hours: 0.0,
+            analysis_certainty: if serious && confidence == "High" {"Medium"} else {confidence}.to_owned(),
+            needs_review: review || serious || category == "Other or Uncertain",
+            limitation: Some("Photo-based preliminary assessment only; verify hidden conditions, stability and repair requirements on site.".to_owned()),
+            defect_findings: Some(findings),
         };
         (a.fully_valid() && category != "Other or Uncertain").then_some(a)
     })();
@@ -671,6 +844,21 @@ pub async fn infer_with_overview(
         if let Some(flags) = earlier_flags {
             result.risk_flags.preserve_positive(&flags);
         }
+        // In the fallback, retain the detailed visual assessment but do not
+        // expand its summary or repair scope with intact scene descriptions.
+        if single_pass {
+            let grounded: Vec<_> = result
+                .observed_evidence
+                .iter()
+                .filter(|e| describes_defect(e))
+                .cloned()
+                .collect();
+            if !grounded.is_empty() {
+                result.observed_evidence = grounded;
+            } else {
+                result.needs_review = true;
+            }
+        }
         if disagreement {
             result.needs_review = true;
         }
@@ -719,7 +907,26 @@ fn assemble(scope: ScopeEvidence, mut detailed: Option<Assessment>) -> Value {
         }
     }
     let assessment = detailed.map(|assessment| {
-        let summary = informative_summary(&assessment.summary, &assessment.category, &assessment.observed_evidence);
+        let mut summary = informative_summary(&assessment.summary, &assessment.category, &assessment.observed_evidence);
+        if assessment.defect_findings.is_some() {
+            let implication = if assessment.risk_flags.immediate_danger {
+                "Potential immediate danger requires prompt qualified site review."
+            } else if assessment.risk_flags.structural_instability_indicator {
+                "Possible support or structural instability requires qualified on-site inspection."
+            } else if assessment.risk_flags.electrical_exposure || assessment.risk_flags.fire_or_smoke_indicator {
+                "Potential electrical or fire hazard requires qualified site review."
+            } else if assessment.risk_flags.blocked_access_or_exit {
+                "Potentially unsafe access requires field verification."
+            } else if assessment.risk_flags.active_flooding {
+                "The visible water hazard requires field verification."
+            } else {
+                ""
+            };
+            if !implication.is_empty() && summary.chars().count() + 1 + implication.chars().count() <= DISPLAY_SUMMARY_MAX_CHARS {
+                summary.push(' ');
+                summary.push_str(implication);
+            }
+        }
         let flags = serde_json::to_value(&assessment.risk_flags).unwrap();
         let safety: Vec<_> = [
             ("immediate_danger", "Possible immediate danger is visible."),
@@ -731,7 +938,8 @@ fn assemble(scope: ScopeEvidence, mut detailed: Option<Assessment>) -> Value {
             ("public_access_exposure", "The issue may expose a public access area."),
         ].into_iter().filter_map(|(key, label)| (flags[key] == true).then_some(label)).collect();
         let followup = assessment.needs_review.then_some("Can Maintenance Office staff inspect and confirm the affected area?");
-        json!({
+        let grounded = assessment.defect_findings.is_some();
+        let mut value = json!({
             "category":assessment.category,"summary":summary,"observed_evidence":assessment.observed_evidence,
             "possible_causes":assessment.possible_causes,"safety_indicators":safety,"risk_flags":flags,
             "recommended_urgency":assessment.recommended_urgency,"urgency_reasons":[assessment.urgency_reason],
@@ -740,13 +948,51 @@ fn assemble(scope: ScopeEvidence, mut detailed: Option<Assessment>) -> Value {
             "analysis_certainty":assessment.analysis_certainty,"needs_review":assessment.needs_review,
             "follow_up_questions":followup.into_iter().collect::<Vec<_>>(),
             "limitations":assessment.limitation.filter(|value| !value.is_empty()).into_iter().collect::<Vec<_>>(),
-        })
+        });
+        if grounded {
+            value["defect_findings"] = json!(assessment.defect_findings);
+            value["estimated_min_hours"] = Value::Null;
+            value["estimated_max_hours"] = Value::Null;
+            value["duration_assumptions"] = json!(["Repair hours are not inferred from photos; qualified field inspection and planning are required."]);
+        }
+        value
     });
     json!({
         "analysis_status":if should_analyze {"Assessed"} else {"No Assessment"},
         "scope_validation":{"decision":decision,"should_analyze":should_analyze,"reason":scope.scope_reason,"detected_subjects":scope.detected_subjects},
         "assessment":assessment,"priority":null,"policy":null
     })
+}
+
+/// Numeric planning references are not measurements of work visible in a
+/// photograph. Unresolved serious hazards or low certainty defer estimates.
+pub(crate) fn planning_hours(a: &Value, reference: &Value) -> (Option<f64>, Option<f64>) {
+    let flags = &a["risk_flags"];
+    if matches!(a["recommended_urgency"].as_str(), Some("High" | "Critical"))
+        || a["analysis_certainty"] == "Low"
+        || a["category"] == "Other or Uncertain"
+        || [
+            "immediate_danger",
+            "structural_instability_indicator",
+            "electrical_exposure",
+            "fire_or_smoke_indicator",
+            "active_flooding",
+            "blocked_access_or_exit",
+        ]
+        .iter()
+        .any(|flag| flags[*flag] == true)
+    {
+        return (None, None);
+    }
+    match (
+        reference["DefaultMinHours"].as_f64(),
+        reference["DefaultMaxHours"].as_f64(),
+    ) {
+        (Some(min), Some(max)) if min > 0.0 && max >= min && max <= 1440.0 => {
+            (Some(min), Some(max))
+        }
+        _ => (None, None),
+    }
 }
 
 pub fn apply_policy(
@@ -871,6 +1117,105 @@ pub fn apply_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_stair_anchorage_keeps_defect_not_scene_context() {
+        let reply = json!({"message":{"content":json!({
+            "s":"damage","c":"structural","u":"High","q":"High","v":false,
+            "e":[
+                {"p":"concrete at stair railing post base","d":"cracked and separated at the edge","r":["instability","public"]},
+                {"p":"blue pipe","d":"visible beside the stairs","r":[]},
+                {"p":"concrete at stair railing post base","d":"cracked and separated at the edge","r":["instability"]}
+            ]
+        }).to_string()},"done_reason":"stop"});
+        let c = compact_candidate(&reply).unwrap();
+        let result = assemble(c.scope, c.assessment);
+        let a = &result["assessment"];
+        assert_eq!(a["defect_findings"].as_array().unwrap().len(), 1);
+        assert_eq!(a["risk_flags"]["structural_instability_indicator"], true);
+        assert_eq!(a["risk_flags"]["immediate_danger"], false);
+        assert_eq!(a["risk_flags"]["public_access_exposure"], true);
+        assert_eq!(a["analysis_certainty"], "Medium");
+        assert!(a["summary"]
+            .as_str()
+            .unwrap()
+            .contains("qualified on-site inspection"));
+        assert_eq!(a["needs_review"], true);
+        assert!(a["summary"].as_str().unwrap().contains("railing post base"));
+        assert!(!a.to_string().contains("blue pipe"));
+        assert!(a["estimated_min_hours"].is_null());
+        let mut result = result;
+        apply_policy(
+            &mut result,
+            &json!({"DefaultUrgency":"Medium"}),
+            &scoring::Context::default(),
+        )
+        .unwrap();
+        assert_eq!(result["assessment"]["recommended_urgency"], "High");
+        assert_eq!(result["priority"]["total"], 85);
+    }
+
+    #[test]
+    fn compact_requires_visual_defect_and_rechecks_unsupported_critical() {
+        let response = |e: Value, urgency: &str| {
+            json!({"message":{"content":json!({
+            "s":"damage","c":"structural","u":urgency,"q":"High","v":false,"e":e
+        }).to_string()}})
+        };
+        assert!(compact_candidate(&response(
+            json!([{"p":"pipe","d":"blue and visible","r":[]}]),
+            "High"
+        ))
+        .is_err());
+        assert!(compact_candidate(&response(
+            json!([{"p":"pipe","d":"blue and visible","r":["danger"]}]),
+            "Critical"
+        ))
+        .is_err());
+        let c = compact_candidate(&response(
+            json!([{"p":"stairs","d":"worn concrete","r":[]}]),
+            "Critical",
+        ))
+        .unwrap();
+        assert!(c.assessment.is_none());
+        // Real visible immediate dangers remain Critical and are never suppressed.
+        let c = compact_candidate(&response(json!([{"p":"stairway edge","d":"collapsed concrete and unprotected drop","r":["danger","instability"]}]),"Critical")).unwrap();
+        assert_eq!(c.assessment.unwrap().recommended_urgency, Urgency::Critical);
+    }
+
+    #[test]
+    fn defect_text_gate_distinguishes_context_and_damage() {
+        for context in [
+            "blue pipe visible",
+            "intact railing",
+            "no visible cracks",
+            "visible near damaged concrete",
+        ] {
+            assert!(!describes_defect(context), "{context}");
+        }
+        for defect in [
+            "cracked concrete at post base",
+            "water dripping from fitting",
+            "exposed wire",
+            "worn stair tread",
+            "debris obstructing exit",
+        ] {
+            assert!(describes_defect(defect), "{defect}");
+        }
+    }
+
+    #[test]
+    fn planning_ranges_are_reference_based_and_deferred_for_serious_risk() {
+        let reference = json!({"DefaultMinHours":2.0,"DefaultMaxHours":8.0});
+        let mut a = json!({"category":"Structural and Surface Damage","recommended_urgency":"Medium","analysis_certainty":"Medium","risk_flags":{}});
+        assert_eq!(planning_hours(&a, &reference), (Some(2.0), Some(8.0)));
+        assert_eq!(planning_hours(&a, &Value::Null), (None, None));
+        a["risk_flags"]["structural_instability_indicator"] = json!(true);
+        assert_eq!(planning_hours(&a, &reference), (None, None));
+        a["risk_flags"] = json!({});
+        a["recommended_urgency"] = json!("Critical");
+        assert_eq!(planning_hours(&a, &reference), (None, None));
+    }
 
     #[test]
     fn summary_reuses_distinct_evidence_without_new_model_text() {

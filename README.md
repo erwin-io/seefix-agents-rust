@@ -29,17 +29,23 @@ After those gates pass, stop the Python Agent and verify its workers have exited
 It is **off by default** until a paired benchmark on the AI laptop confirms that
 the same image corpus retains acceptable scope, category, urgency, risks and
 readable evidence at lower latency. Set it back to `0` and restart the agent to
-restore the existing two-pass behavior. No completion inference, shared Ollama
+restore two-pass visual inference (the safer draft and planning rules remain active). No completion inference, shared Ollama
 transport, model, concurrency or database schema is changed.
 
-The compact fast path replaces the previous verbose combined schema, which
-generated 403–412 tokens and triggered the legacy recheck in two real laptop
-tests. It asks for nine short fields (scope, category, urgency, certainty, review,
-risk codes, subject, observations and preliminary repair-hour range), with a
-224-token budget for one photo and 256 for multiple photos (never above the
-configured output limit). Rust maps these fields to the existing response,
-constructs the summary from observations, expands risk codes and applies
-the existing deterministic policy. Unsupported cause hypotheses are not invented.
+The v22 compact fast path uses six fields (scope, category, urgency, certainty,
+review and up to three distinct defect findings). Each finding identifies
+the affected component/location, the observed defective condition, and
+risk codes grounded in that condition. The model is instructed to merge
+different views of the same defect, not include unaffected surrounding objects,
+and distinguish suspect instability from visible imminent danger. Rust rejects
+ungrounded/invalid evidence, removes scene-only entries without risk flags,
+deduplicates equivalent findings, and preserves valid safety flags. The same
+224-token single-photo and 256-token multi-photo output budgets remain.
+The text check is a conservative quality gate, not independent proof of damage.
+
+The compact schema no longer asks the model to guess repair hours, staff or
+hidden causes. Rust emits specific observations, a concise risk implication
+where indicated, and review/limitations without an additional inference call.
 
 **Multi-photo optimization:** the compact path presents 2–9 distinct photos as
 one numbered contact sheet by default. Exact duplicate prepared images are
@@ -69,8 +75,23 @@ incomplete detail reuses that scope and requests only the detailed
 visual pass using the same visual input, with human review. Negative, low-certainty, malformed or truncated
 responses fall back to the existing screening/detailed assessment on the distinct prepared photos. Earlier
 positive evidence and risk flags are retained for human review if a subsequent
-recheck disagrees. Fallback can take longer than the old path. Priority policy
-and Maintenance Request generation are unchanged.
+recheck disagrees. Fallback can take longer than the old path. The deterministic priority policy
+and category safety floors remain unchanged. Critical claims without an
+immediate-danger finding are rechecked rather than automatically downgraded.
+
+**Grounded Maintenance Request drafts:** draft generation now uses the recorded
+defect findings directly, without an extra text-only Qwen call. For old or
+fallback assessments, defect-like recorded observations are inspection targets,
+not repair authorizations. The draft includes specific scope, conditional
+corrective work, required capability, risk-linked safety guidance, and existing
+category/historical skills and material references. It does not add irrelevant
+visible objects or model-invented material suggestions. Hazardous/uncertain
+cases defer labor, crew and duration estimates (nullable existing DB fields);
+other cases can use valid category defaults and sufficient historical crew or
+elapsed-duration records, explicitly labeled preliminary reference ranges.
+No estimate certifies labor or repair requirements. Human routing and approval
+remain unchanged. Audit mode is `defect_grounded`; regenerated drafts also
+use the new grounding logic.
 
 **Mobile caption integration contract:** the reporter app
 can obtain the image description alongside its authenticity check and send the
@@ -86,4 +107,12 @@ Measure logs with `report contact_sheet`, `inference_path=single_pass compact=tr
 `inference_path=detail_recheck`, or `inference_path=legacy_recheck` and the
 `compact_recheck_reason` diagnostic and existing Ollama timing metrics. Test clear
 hazards, normal intact facilities, unrelated and unclear images, multiple photos,
-and misleading captions. A real benchmark is required before enabling by default.
+and misleading captions. Benchmark the same labeled photos in two-pass and
+compact modes, with cold/warm timings separated and independent review of
+defect location, risk recall, urgency, unsupported repairs and scope. Include
+the staircase rail-anchor case with nearby intact pipe/fence, an actually
+damaged pipe, blocked exits, a severe structural hazard, normal stairs and
+mixed views. Require at least baseline safety-hazard recall and case-level
+accuracy, no unsupported repair targets, and improved end-to-end latency.
+Automated mock tests verify contract and grounding, not actual model accuracy;
+a real laptop benchmark is required before enabling by default.
