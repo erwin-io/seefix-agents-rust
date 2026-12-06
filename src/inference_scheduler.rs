@@ -1,17 +1,18 @@
 //! Non-preemptive, bounded-priority inference admission. No extra model requests.
-use std::{collections::VecDeque, sync::Mutex};
+use std::{collections::VecDeque, sync::Mutex, time::{Duration, Instant}};
 use tokio::sync::Notify;
 
 const MAX_PRIORITY_BURST: usize = 3;
+const AGE_LIMIT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Lane { Report, Background }
+pub(crate) enum Lane { SafetyReport, Report, Background }
 
 #[derive(Default)]
 struct State {
     active: usize,
     next: u64,
-    waiting: VecDeque<(u64, Lane)>,
+    waiting: VecDeque<(u64, Lane, Instant)>,
     burst: usize,
 }
 
@@ -32,7 +33,7 @@ struct Waiter<'a> { scheduler: &'a Scheduler, id: u64, admitted: bool }
 impl Drop for Waiter<'_> {
     fn drop(&mut self) {
         if !self.admitted {
-            self.scheduler.state.lock().unwrap().waiting.retain(|(id,_)| *id != self.id);
+            self.scheduler.state.lock().unwrap().waiting.retain(|(id,_,_)| *id != self.id);
             self.scheduler.changed.notify_waiters();
         }
     }
@@ -47,7 +48,7 @@ impl Scheduler {
             let mut state = self.state.lock().unwrap();
             let id = state.next;
             state.next = state.next.wrapping_add(1);
-            state.waiting.push_back((id,lane));
+            state.waiting.push_back((id,lane,Instant::now()));
             id
         };
         let mut waiter = Waiter { scheduler:self, id, admitted:false };
@@ -57,16 +58,11 @@ impl Scheduler {
             changed.as_mut().enable();
             let admitted = {
                 let mut state = self.state.lock().unwrap();
-                let report = state.waiting.iter().position(|(_,lane)| *lane == Lane::Report);
-                let background = state.waiting.iter().position(|(_,lane)| *lane == Lane::Background);
-                let chosen = match (report,background) {
-                    (Some(r),Some(b)) => Some(if state.burst >= MAX_PRIORITY_BURST {b} else {r}),
-                    (r,b) => r.or(b),
-                };
+                let chosen = choose(&state, Instant::now());
                 if state.active < self.limit && chosen.is_some_and(|i| state.waiting[i].0 == id) {
-                    let (_,lane) = state.waiting.remove(chosen.unwrap()).unwrap();
+                    let (_,lane,_) = state.waiting.remove(chosen.unwrap()).unwrap();
                     state.active += 1;
-                    state.burst = if lane == Lane::Report {
+                    state.burst = if lane != Lane::Background {
                         state.burst.saturating_add(1).min(MAX_PRIORITY_BURST)
                     } else { 0 };
                     true
@@ -99,15 +95,40 @@ impl Scheduler {
     }
 }
 
+// Age promotes the oldest waiting request regardless of class. Burst bounds
+// background delay even before the age threshold; no running call is preempted.
+fn choose(state: &State, now: Instant) -> Option<usize> {
+    if state.waiting.front().is_some_and(|(_,_,at)| now.saturating_duration_since(*at) >= AGE_LIMIT) {
+        return Some(0);
+    }
+    let background = state.waiting.iter().position(|(_,lane,_)| *lane == Lane::Background);
+    if state.burst >= MAX_PRIORITY_BURST && background.is_some() { return background; }
+    state.waiting.iter().position(|(_,lane,_)| *lane == Lane::SafetyReport)
+        .or_else(|| state.waiting.iter().position(|(_,lane,_)| *lane == Lane::Report))
+        .or(background)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{sync::Arc,time::Duration};
+    use std::sync::Arc;
     use tokio::sync::mpsc;
     async fn queued(s:&Scheduler,n:usize) {
         tokio::time::timeout(Duration::from_secs(2),async {
             while s.state.lock().unwrap().waiting.len()!=n { tokio::task::yield_now().await; }
         }).await.unwrap();
+    }
+    #[test]
+    fn severity_and_aging_are_bounded() {
+        let now=Instant::now();
+        let mut s=State::default();
+        s.waiting.push_back((0,Lane::Report,now));
+        s.waiting.push_back((1,Lane::SafetyReport,now));
+        s.waiting.push_back((2,Lane::Background,now));
+        assert_eq!(choose(&s,now),Some(1));
+        s.burst=MAX_PRIORITY_BURST;
+        assert_eq!(choose(&s,now),Some(2));
+        assert_eq!(choose(&s,now+AGE_LIMIT),Some(0));
     }
     #[tokio::test]
     async fn report_priority_is_bounded_and_fifo_within_lane() {

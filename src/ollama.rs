@@ -117,10 +117,18 @@ impl Ollama {
         tokens: u32,
         keep_alive: &str,
     ) -> TransportResult<Value> {
+        self.chat_report_request(messages,schema,context,tokens,keep_alive,false).await
+    }
+
+    pub(crate) async fn chat_report_request(
+        &self, messages: Value, schema: Value, context: u32, tokens: u32,
+        keep_alive: &str, safety_hint: bool,
+    ) -> TransportResult<Value> {
         let queued_at = Instant::now();
-        let _slot = self.scheduler.acquire(Lane::Report).await;
+        let lane = if safety_hint { Lane::SafetyReport } else { Lane::Report };
+        let _slot = self.scheduler.acquire(lane).await;
         eprintln!(
-            "SEEFIX Ollama slot acquired lane=REPORT queue_wait_ms={} output_tokens={} single_request=true",
+            "SEEFIX Ollama slot acquired lane={lane:?} queue_wait_ms={} output_tokens={} single_request=true",
             queued_at.elapsed().as_millis(),
             tokens
         );

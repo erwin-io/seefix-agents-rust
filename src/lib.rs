@@ -19,3 +19,5 @@ mod report_planning;
 pub mod report_workers;
 
 mod inference_scheduler;
+
+mod safety_hint;

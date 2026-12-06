@@ -13,9 +13,9 @@ const USER: &str = include_str!("../sql/inspection_user.txt");
 const RECHECK: &str = include_str!("../sql/inspection_recheck.txt");
 const COMBINED: &str = include_str!("../sql/inspection_combined.txt");
 const MULTIPLE_PHOTOS: &str = "Assess every attached photo together; the first is the primary view. A visible issue in any photo can establish a maintenance issue. Classify the most safety-relevant issue, retain all relevant risk flags, and use photo numbers when useful. Clean or unrelated photos cannot negate a visible hazard.";
-pub const VERSION: &str = "facility-inspection-v18-shared-prompt-evidence-summary";
-pub const SINGLE_PASS_VERSION: &str = "facility-inspection-v27-scene-hazard-single-request";
-pub const CONTACT_SHEET_VERSION: &str = "facility-inspection-v27-contact-sheet-scene-hazard";
+pub const VERSION: &str = "facility-inspection-v19-category-evidence-summary";
+pub const SINGLE_PASS_VERSION: &str = "facility-inspection-v28-category-evidence-single-request";
+pub const CONTACT_SHEET_VERSION: &str = "facility-inspection-v28-contact-sheet-category-evidence";
 const DISPLAY_SUMMARY_MAX_CHARS: usize = 420;
 const COMPACT_OUTPUT_TOKENS: u32 = 224;
 const COMPACT_MULTI_PHOTO_TOKENS: u32 = 256;
@@ -1339,6 +1339,7 @@ pub async fn infer_with_overview(
 ) -> crate::report_engine::Result<Value> {
     let overview = overview.filter(|_| single_pass && images.len() > 1);
     let metadata = visual_metadata(metadata);
+    let safety_hint = crate::safety_hint::reporter_hint(&metadata);
     let messages = |prompt: &str, include_metadata: bool| {
         let mut content = if images.len() > 1 {
             format!("{MULTIPLE_PHOTOS}\n\n{prompt}")
@@ -1378,12 +1379,13 @@ pub async fn infer_with_overview(
             COMPACT_OUTPUT_TOKENS
         };
         let response = ollama
-            .chat_single_request(
+            .chat_report_request(
                 compact_messages,
                 compact_schema(),
                 context,
                 tokens.min(budget),
                 keep_alive,
+                safety_hint,
             )
             .await?;
         let parsed = compact_candidate(&response).map_err(|reason| {

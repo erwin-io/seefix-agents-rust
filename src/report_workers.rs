@@ -260,8 +260,7 @@ impl Queue {
 
     async fn claim(self, engine: &EngineState, name: &str) -> Result<Option<Job>> {
         let row: Option<(Uuid,Uuid,i32)> = match self {
-            Queue::Report => sqlx::query_as(r#"SELECT "Id","Id","AgentAttemptCount" FROM "dbo"."ClaimNextPendingReport"($1)"#)
-                .bind(name).fetch_optional(&engine.db).await?,
+            Queue::Report => claim_prioritized_report(&engine.db,name).await?,
             Queue::Reassessment => sqlx::query_as(r#"SELECT "JobId","ReportId","Attempt" FROM "dbo"."ClaimNextAssessmentRegeneration"($1)"#)
                 .bind(format!("{name}-reassessment")).fetch_optional(&engine.db).await?,
             Queue::Draft => return claim_draft(engine,name).await,
@@ -420,4 +419,26 @@ async fn finish_draft(engine: &EngineState, job: Job, error: Option<&str>) -> Re
         .bind(state).bind(error).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(())
+}
+
+// Preserve the existing atomic claim routine and attempt fencing. Lock an eligible
+// candidate in the same transaction, prioritizing only unverified safety text.
+// Once a report has waited 5 minutes, oldest-first overrides hint priority.
+async fn claim_prioritized_report(db: &sqlx::PgPool, name: &str) -> Result<Option<(Uuid,Uuid,i32)>> {
+    let mut tx=db.begin().await?;
+    let id: Option<Uuid>=sqlx::query_scalar(r#"
+        SELECT r."Id" FROM dbo."Reports" r
+        WHERE r."Status"='SUBMITTED' AND r."AgentStatus"='PENDING'
+          AND (r."AgentNextRetryAt" IS NULL OR r."AgentNextRetryAt"<=now())
+        ORDER BY CASE WHEN r."CreatedAt"<=now()-interval '5 minutes' THEN 0
+          WHEN split_part(COALESCE(r."Description",''),'Supplemental AI image descriptions (DeepAI; unverified, not reporter statements):',1) ~* $1 THEN 1
+          ELSE 2 END, r."CreatedAt", r."Id"
+        LIMIT 1 FOR UPDATE SKIP LOCKED"#)
+        .bind(crate::safety_hint::SQL_PATTERN).fetch_optional(&mut *tx).await?;
+    let row=if let Some(id)=id {
+        sqlx::query_as(r#"SELECT "Id","Id","AgentAttemptCount" FROM dbo."ClaimReportForAgent"($1,$2)"#)
+            .bind(id).bind(name).fetch_optional(&mut *tx).await?
+    } else { None };
+    tx.commit().await?;
+    Ok(row)
 }
