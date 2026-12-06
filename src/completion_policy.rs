@@ -6,6 +6,9 @@ use std::sync::LazyLock;
 #[serde(deny_unknown_fields)]
 pub struct Model {
     pub visible_issue_improved: bool,
+    // Missing in older results: never infer disappearance from improvement alone.
+    #[serde(default)]
+    pub visible_issue_no_longer_observed: bool,
     pub visible_issue_still_present: bool,
     pub insufficient_completion_image: bool,
     pub additional_visible_concern: bool,
@@ -18,7 +21,7 @@ pub struct Model {
 }
 
 const REVIEW: &str =
-    "Visual comparison only; final completion acceptance remains with the Maintenance Supervisor.";
+    "Visual comparison only; final acceptance requires authorized SEEFIX policy or qualified review.";
 const LIMITATION: &str = "Images cannot establish hidden repair quality, safety, code compliance, installation quality, or final completion acceptance.";
 
 static REPLACEMENTS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
@@ -137,6 +140,10 @@ impl Model {
             self.limitations.truncate(7);
             self.limitations.push(LIMITATION.to_owned());
         }
+        // Inconsistent or incomplete evidence cannot be an affirmative disappearance observation.
+        if !self.visible_issue_improved || self.visible_issue_still_present || self.insufficient_completion_image || self.additional_visible_concern {
+            self.visible_issue_no_longer_observed = false;
+        }
         self.needs_maintenance_supervisor_review = true;
         self
     }
@@ -164,6 +171,7 @@ mod tests {
     fn visible_improvement_does_not_waive_human_acceptance() {
         let model = Model {
             visible_issue_improved: true,
+            visible_issue_no_longer_observed: false,
             visible_issue_still_present: false,
             insufficient_completion_image: false,
             additional_visible_concern: false,
@@ -178,5 +186,6 @@ mod tests {
         assert!(model.summary.contains(REVIEW));
         assert!(!model.summary.contains("properly installed"));
         assert!(model.limitations.iter().any(|value| value == LIMITATION));
+        assert!(!model.visible_issue_no_longer_observed);
     }
 }

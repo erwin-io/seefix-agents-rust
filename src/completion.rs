@@ -24,7 +24,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 const PROMPT: &str = include_str!("../sql/completion_prompt.txt");
-const PROMPT_VERSION: &str = "facility-completion-v4-compact-visual-assessment";
+const PROMPT_VERSION: &str = "facility-completion-v5-verified-visual-evidence";
 type AssessmentError = Box<dyn Error + Send + Sync>;
 
 pub struct Worker {
@@ -280,6 +280,7 @@ impl Worker {
         };
         Ok(json!({
             "work_order_id": id.to_string(), "visual_result": model.visual_result(), "model_response": model,
+            "evidence_contract": {"version":"v3-visual-evidence-1", "completion_submitted_at":row["CompletionSubmittedAt"], "before_count":row["OriginalImageCount"], "after_count":after.len(), "distinct_after_count":images.len().saturating_sub(1)},
             "planned_vs_actual": {
                 "durationDays": compare("Duration days", "plannedDurationDays", "actualDurationDays"),
                 "crewSize": compare("Crew size", "plannedCrewSize", "actualCrewSize"),
@@ -307,10 +308,10 @@ fn encode_evidence(prepared: &[PreparedImage]) -> Vec<String> {
 fn schema() -> Value {
     json!({
         "type":"object", "additionalProperties":false,
-        "required":["visible_issue_improved","visible_issue_still_present","insufficient_completion_image",
+        "required":["visible_issue_improved","visible_issue_no_longer_observed","visible_issue_still_present","insufficient_completion_image",
             "additional_visible_concern","summary","needs_maintenance_supervisor_review"],
         "properties": {
-            "visible_issue_improved":{"type":"boolean"}, "visible_issue_still_present":{"type":"boolean"},
+            "visible_issue_improved":{"type":"boolean"}, "visible_issue_no_longer_observed":{"type":"boolean"}, "visible_issue_still_present":{"type":"boolean"},
             "insufficient_completion_image":{"type":"boolean"}, "additional_visible_concern":{"type":"boolean"},
             "needs_maintenance_supervisor_review":{"type":"boolean"}, "summary":{"type":"string","minLength":5,"maxLength":240},
             "observed_changes":{"type":"array","items":{"type":"string","maxLength":90},"maxItems":4},

@@ -5,11 +5,12 @@ Compare only visible appearance and image usability.
 Consider all attached completion images together. If important visual details are unclear, flag insufficient evidence.
 
 You may say whether the reported visible issue appears improved, remains visible, whether completion evidence is insufficient, or whether another visible concern appears.
+Set visible_issue_no_longer_observed true ONLY when the same defect and affected area are clearly visible in comparable before/after images, the entire visible defect is no longer apparent, and the evidence is not insufficient, contradictory, or showing another concern. Partial improvement, obscured/different area, or uncertain comparison must be false.
 You must not certify electrical-code compliance, structural safety, engineering adequacy, regulatory compliance, hidden repair quality, installation quality, or final completion.
 Do not state that an area is safe, that an installation is proper/correct, or that the repair/work is complete, approved, accepted, certified, or ready to be closed.
 Use wording such as "appears visibly improved", "the previously visible issue is no longer apparent in the submitted image", or "the evidence supports a visible-improvement comparison".
 Always state limitations where image evidence cannot establish hidden conditions, safety, workmanship quality, or compliance.
-The Maintenance Supervisor remains responsible for the final complete/rework decision.
-The field needs_maintenance_supervisor_review MUST always be true because Maintenance Supervisor review is mandatory even when the visible result appears improved.
+The model provides evidence only. Authorized SEEFIX policy or qualified human review determines final administrative completion/rework.
+The field needs_maintenance_supervisor_review MUST always be true; the model itself never authorizes closure.
 Keep the response concise. Use one or two complete sentences for the summary, short distinct observations, and brief limitations. Avoid repeating the same finding or review notice.
 Return one compact JSON object only, matching the supplied schema.
