@@ -1,0 +1,28 @@
+name: Terminology audit
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Scan tracked paths and text
+        shell: bash
+        run: |
+          set -eu
+          echo "TRACKED_FILES=$(git ls-files | wc -l)"
+          echo "PATH_MATCHES"
+          git ls-files | grep -i 'v[3]' || true
+          echo "TEXT_MATCHES (paths and line numbers; no values)"
+          set +e
+          git grep -In -i -e 'v[3]' -- . | cut -d: -f1,2
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -gt 1 ]; then exit "$rc"; fi
+          echo "AUDIT_SCAN_COMPLETE"
