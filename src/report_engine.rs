@@ -141,6 +141,21 @@ impl EngineState {
         let mut knowledge = Value::Null;
         if let Some(category) = result["assessment"]["category"].as_str() {
             knowledge = self.knowledge(report, &bundle, category).await?;
+            // Reference retrieval is optional and bounded. It does not change
+            // visual evidence, scores, planning facts or executable policy.
+            let observed = result["assessment"]["summary"].as_str().unwrap_or_default();
+            let search = format!("{category} {observed}");
+            let references = tokio::time::timeout(
+                Duration::from_millis(750),
+                sqlx::query_scalar::<_, Value>(include_str!("../sql/v3_advisory_references.sql"))
+                    .bind(search)
+                    .fetch_one(&self.db),
+            )
+            .await;
+            result["advisory_references"] = match references {
+                Ok(Ok(value)) => value,
+                _ => json!([]),
+            };
             // Apply hard safety floors and active DB guidance in one pass so
             // the original model urgency is preserved in the audit record.
             let context = scoring::Context {
