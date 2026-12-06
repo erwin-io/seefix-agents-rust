@@ -24,7 +24,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 const PROMPT: &str = include_str!("../sql/completion_prompt.txt");
-const PROMPT_VERSION: &str = "facility-completion-v5-verified-visual-evidence";
+const PROMPT_VERSION: &str = "facility-completion-v6-all-original-photos";
 type AssessmentError = Box<dyn Error + Send + Sync>;
 
 pub struct Worker {
@@ -195,14 +195,18 @@ impl Worker {
             .as_str()
             .filter(|text| !text.trim().is_empty())
             .ok_or("Completion submission has no repair notes.")?;
-        let original = row["OriginalImage"]
-            .as_str()
-            .ok_or("Original Report image is missing.")?;
+        let before = row["OriginalImages"]
+            .as_array()
+            .filter(|values| (1..=5).contains(&values.len()))
+            .ok_or("One to five original Report images are required.")?;
         let after = row["CompletionImages"]
             .as_array()
-            .filter(|values| !values.is_empty())
+            .filter(|values| (1..=5).contains(&values.len()))
             .ok_or("Completion image is missing.")?;
-        let mut urls = vec![original];
+        let mut urls = Vec::with_capacity(before.len() + after.len());
+        for image in before {
+            urls.push(image.as_str().ok_or("Original Report image URL is invalid.")?);
+        }
         for image in after {
             let url = image.as_str().ok_or("Completion image URL is invalid.")?;
             urls.push(url);
@@ -215,7 +219,11 @@ impl Worker {
         } else {
             self.downloader.prepare_many(&urls).await?
         };
-        let images = encode_evidence(&prepared);
+        let before_images = encode_evidence(&prepared[..before.len()]);
+        let after_images = encode_evidence(&prepared[before.len()..]);
+        let distinct_before_count = before_images.len();
+        let distinct_after_count = after_images.len();
+        let images: Vec<_> = before_images.into_iter().chain(after_images).collect();
         let started = Instant::now();
         let materials = |stage: &str| {
             row["Materials"]
@@ -241,7 +249,7 @@ impl Worker {
             "plannedMaterials": planned, "actualMaterials": actual,
         });
         let prompt = format!(
-            "Compare the original report image with the completion image(s) using the rules above.\nDescribe only visible changes. Do not declare final completion, safety, or installation quality.\nUse the following recorded work-order facts only as supplemental context:\n{}",
+            "The first {distinct_before_count} images are BEFORE; the following {distinct_after_count} are AFTER. Compare every original defect with the completion evidence.\nDescribe only visible changes. Do not declare final completion, safety, or installation quality.\nUse the following recorded work-order facts only as supplemental context:\n{}",
             serde_json::to_string(&context)?
         );
         eprintln!(
@@ -280,7 +288,7 @@ impl Worker {
         };
         Ok(json!({
             "work_order_id": id.to_string(), "visual_result": model.visual_result(), "model_response": model,
-            "evidence_contract": {"version":"v3-visual-evidence-1", "completion_submitted_at":row["CompletionSubmittedAt"], "before_count":row["OriginalImageCount"], "after_count":after.len(), "distinct_after_count":images.len().saturating_sub(1)},
+            "evidence_contract": {"version":"v3-visual-evidence-2", "completion_submitted_at":row["CompletionSubmittedAt"], "before_count":before.len(), "distinct_before_count":distinct_before_count, "after_count":after.len(), "distinct_after_count":distinct_after_count},
             "planned_vs_actual": {
                 "durationDays": compare("Duration days", "plannedDurationDays", "actualDurationDays"),
                 "crewSize": compare("Crew size", "plannedCrewSize", "actualCrewSize"),
@@ -297,11 +305,8 @@ fn encode_evidence(prepared: &[PreparedImage]) -> Vec<String> {
     let mut completion_images = HashSet::new();
     prepared
         .iter()
-        .enumerate()
-        .filter(|(index, photo)| {
-            *index == 0 || completion_images.insert(photo.jpeg_bytes.as_slice())
-        })
-        .map(|(_, photo)| STANDARD.encode(&photo.jpeg_bytes))
+        .filter(|photo| completion_images.insert(photo.jpeg_bytes.as_slice()))
+        .map(|photo| STANDARD.encode(&photo.jpeg_bytes))
         .collect()
 }
 
@@ -343,13 +348,20 @@ mod tests {
             photo(b"different"),
         ];
         assert_eq!(
-            encode_evidence(&photos),
+            [encode_evidence(&photos[..1]), encode_evidence(&photos[1..])].concat(),
             vec![
                 STANDARD.encode(b"same"),
                 STANDARD.encode(b"same"),
                 STANDARD.encode(b"different")
             ]
         );
+    }
+
+    #[test]
+    fn multiple_before_and_after_preserve_roles_and_deduplicate_within_roles() {
+        let photos = [photo(b"before1"), photo(b"before2"), photo(b"before1"), photo(b"before2"), photo(b"after2")];
+        assert_eq!(encode_evidence(&photos[..3]), vec![STANDARD.encode(b"before1"), STANDARD.encode(b"before2")]);
+        assert_eq!(encode_evidence(&photos[3..]), vec![STANDARD.encode(b"before2"), STANDARD.encode(b"after2")]);
     }
 
     #[test]
