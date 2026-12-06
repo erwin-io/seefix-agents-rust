@@ -442,3 +442,43 @@ async fn claim_prioritized_report(db: &sqlx::PgPool, name: &str) -> Result<Optio
     tx.commit().await?;
     Ok(row)
 }
+
+#[cfg(test)]
+mod priority_claim_tests {
+    use super::*;
+    #[tokio::test]
+    #[ignore = "requires a dedicated disposable PostgreSQL database"]
+    async fn prioritized_claim_is_fenced_aged_and_retry_eligible() {
+        let raw=std::env::var("SEEFIX_REPORT_QUEUE_TEST_DATABASE_URL").unwrap();
+        let url=url::Url::parse(&raw).unwrap();
+        assert!(matches!(url.host_str(),Some("127.0.0.1"|"localhost")));
+        assert_eq!(url.path(),"/seefix_report_queue_test");
+        let pool=sqlx::postgres::PgPoolOptions::new().max_connections(4).connect(&raw).await.unwrap();
+        sqlx::raw_sql(r#"
+            CREATE SCHEMA dbo;
+            CREATE TABLE dbo."Reports" ("Id" uuid PRIMARY KEY,"Status" text,"AgentStatus" text,"Description" text,"CreatedAt" timestamptz,"AgentNextRetryAt" timestamptz,"AgentAttemptCount" integer DEFAULT 0);
+            CREATE FUNCTION dbo."ClaimReportForAgent"(p_id uuid,p_name text) RETURNS TABLE("Id" uuid,"ReportNo" text,"AgentAttemptCount" integer) LANGUAGE sql AS $$
+                UPDATE dbo."Reports" r SET "AgentStatus"='PROCESSING',"AgentAttemptCount"=r."AgentAttemptCount"+1
+                WHERE r."Id"=p_id AND r."AgentStatus" IN ('PENDING','FAILED') RETURNING r."Id",'fixture'::text,r."AgentAttemptCount"
+            $$;
+            INSERT INTO dbo."Reports"("Id","Status","AgentStatus","Description","CreatedAt","AgentNextRetryAt") VALUES
+            ('00000000-0000-4000-8000-000000000001','SUBMITTED','PENDING','ordinary aged',now()-interval '6 minutes',NULL),
+            ('00000000-0000-4000-8000-000000000002','SUBMITTED','PENDING','ordinary',now()-interval '1 minute',NULL),
+            ('00000000-0000-4000-8000-000000000003','SUBMITTED','PENDING','sparking wire',now(),NULL),
+            ('00000000-0000-4000-8000-000000000004','SUBMITTED','PENDING','blocked exit',now()-interval '10 minutes',now()+interval '1 hour'),
+            ('00000000-0000-4000-8000-000000000005','SUBMITTED','PENDING','Paint chip. Supplemental AI image descriptions (DeepAI; unverified, not reporter statements): smoke',now(),NULL),
+            ('00000000-0000-4000-8000-000000000006','CANCELLED','PENDING','fire alarm',now()-interval '10 minutes',NULL);
+        "#).execute(&pool).await.unwrap();
+        let id=|n:u128| Uuid::from_u128(0x00000000000040008000000000000000+n);
+        let first=claim_prioritized_report(&pool,"a").await.unwrap().unwrap();
+        assert_eq!(first,(id(1),id(1),1));
+        let second=claim_prioritized_report(&pool,"b").await.unwrap().unwrap();
+        assert_eq!(second,(id(3),id(3),1));
+        let (a,b)=tokio::join!(claim_prioritized_report(&pool,"c"),claim_prioritized_report(&pool,"d"));
+        let mut claimed=vec![a.unwrap().unwrap().0,b.unwrap().unwrap().0];
+        claimed.sort();
+        assert_eq!(claimed,vec![id(2),id(5)]);
+        assert!(claim_prioritized_report(&pool,"e").await.unwrap().is_none());
+        pool.close().await;
+    }
+}
