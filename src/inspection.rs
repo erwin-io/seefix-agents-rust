@@ -1692,7 +1692,7 @@ pub fn apply_policy(
     assessment["recommended_urgency"] = json!(effective);
     assessment["needs_review"] = json!(review);
     result["policy"] = json!({"raw_urgency":raw,"effective_urgency":effective,"policy_applied":effective != raw || review != original_review,
-        "policy_version":"facility-policy-v3-evidence-grounded","reason":reasons.join(" "),"needs_review":review});
+        "policy_version":"facility-policy-evidence-grounded-3","reason":reasons.join(" "),"needs_review":review});
     result["priority"] = json!(priority);
     Ok(())
 }

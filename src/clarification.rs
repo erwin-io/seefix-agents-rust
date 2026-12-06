@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use std::sync::LazyLock;
 
 const CONTEXT: &str = include_str!("../sql/clarification_context.sql");
-const PROMPT_VERSION: &str = "procurement-clarification-v3-maintenance-supervisor";
+const PROMPT_VERSION: &str = "procurement-clarification-maintenance-supervisor-3";
 const SYSTEM: &str = "You draft a Maintenance-Supervisor-reviewable response to a Procurement clarification using only recorded SEEFIX facts.\n\
 Do not invent field observations, silently change scope, approve Procurement, select providers, or make authoritative engineering certifications.\n\
 Identify uncertainty and set the structured field field_inspection_required=true when recorded facts cannot answer safely.\n\

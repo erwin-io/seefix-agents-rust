@@ -149,12 +149,12 @@ impl EngineState {
                 Duration::from_millis(750),
                 async {
                     let references = sqlx::query_scalar::<_, Value>(
-                        include_str!("../sql/v3_advisory_references.sql"),
+                        include_str!("../sql/automation_advisory_references.sql"),
                     )
                     .bind(search)
                     .fetch_one(&self.db);
                     let historical = sqlx::query_scalar::<_, i32>(
-                        r#"SELECT dbo."V3VerifiedHistoricalReferenceCount"($1::text)"#,
+                        r#"SELECT dbo."AutomationVerifiedHistoricalReferenceCount"($1::text)"#,
                     )
                     .bind(category)
                     .fetch_one(&self.db);

@@ -41,7 +41,7 @@ fn percentile(values: &[u128], fraction: f64) -> Option<u128> {
 async fn main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.len() != 3 {
-        return Err("Usage: cargo run --release --example v3_benchmark -- MANIFEST.json OUTPUT.json REPEATS".into());
+        return Err("Usage: cargo run --release --example assessment_benchmark -- MANIFEST.json OUTPUT.json REPEATS".into());
     }
     let repeats: usize = args[2].parse()?;
     if !(1..=20).contains(&repeats) {
