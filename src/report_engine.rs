@@ -147,15 +147,30 @@ impl EngineState {
             let search = format!("{category} {observed}");
             let references = tokio::time::timeout(
                 Duration::from_millis(750),
-                sqlx::query_scalar::<_, Value>(include_str!("../sql/v3_advisory_references.sql"))
+                async {
+                    let references = sqlx::query_scalar::<_, Value>(
+                        include_str!("../sql/v3_advisory_references.sql"),
+                    )
                     .bind(search)
-                    .fetch_one(&self.db),
+                    .fetch_one(&self.db);
+                    let historical = sqlx::query_scalar::<_, i32>(
+                        r#"SELECT dbo."V3VerifiedHistoricalReferenceCount"($1::text)"#,
+                    )
+                    .bind(category)
+                    .fetch_one(&self.db);
+                    tokio::join!(references, historical)
+                },
             )
             .await;
-            result["advisory_references"] = match references {
-                Ok(Ok(value)) => value,
-                _ => json!([]),
+            let (public_refs, verified_count) = match references {
+                Ok((public_refs, verified_count)) => (
+                    public_refs.unwrap_or_else(|_| json!([])),
+                    verified_count.ok(),
+                ),
+                Err(_) => (json!([]), None),
             };
+            result["advisory_references"] = public_refs;
+            knowledge["verified_historical_reference_count"] = json!(verified_count);
             // Apply hard safety floors and active DB guidance in one pass so
             // the original model urgency is preserved in the audit record.
             let context = scoring::Context {
