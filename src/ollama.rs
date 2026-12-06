@@ -5,7 +5,8 @@ use std::{
     sync::LazyLock,
     time::{Duration, Instant},
 };
-use tokio::sync::{Notify, Semaphore, SemaphorePermit};
+use tokio::sync::Semaphore;
+use crate::inference_scheduler::{Lane, Scheduler};
 
 type TransportResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -16,9 +17,8 @@ pub struct Ollama {
     client: Client,
     base: String,
     pub model: String,
-    slots: Semaphore,
+    scheduler: Scheduler,
     interactive_waiters: Semaphore,
-    slot_released: Notify,
     timeout: Duration,
 }
 
@@ -36,18 +36,6 @@ pub enum InteractiveError {
     Transport,
 }
 
-struct Slot<'a> {
-    permit: Option<SemaphorePermit<'a>>,
-    released: &'a Notify,
-}
-
-impl Drop for Slot<'_> {
-    fn drop(&mut self) {
-        drop(self.permit.take());
-        self.released.notify_waiters();
-    }
-}
-
 impl Ollama {
     pub fn new(
         base: String,
@@ -62,9 +50,8 @@ impl Ollama {
                 .build()?,
             base: base.trim_end_matches('/').to_owned(),
             model,
-            slots: Semaphore::new(slots.clamp(1, Semaphore::MAX_PERMITS)),
+            scheduler: Scheduler::new(slots.clamp(1, Semaphore::MAX_PERMITS)),
             interactive_waiters: Semaphore::new(4),
-            slot_released: Notify::new(),
             timeout,
         })
     }
@@ -131,12 +118,9 @@ impl Ollama {
         keep_alive: &str,
     ) -> TransportResult<Value> {
         let queued_at = Instant::now();
-        let _slot = Slot {
-            permit: Some(self.slots.acquire().await?),
-            released: &self.slot_released,
-        };
+        let _slot = self.scheduler.acquire(Lane::Report).await;
         eprintln!(
-            "SEEFIX Ollama slot acquired queue_wait_ms={} output_tokens={} single_request=true",
+            "SEEFIX Ollama slot acquired lane=REPORT queue_wait_ms={} output_tokens={} single_request=true",
             queued_at.elapsed().as_millis(),
             tokens
         );
@@ -160,12 +144,9 @@ impl Ollama {
         timeout: Duration,
     ) -> TransportResult<Value> {
         let queued_at = Instant::now();
-        let _slot = Slot {
-            permit: Some(self.slots.acquire().await?),
-            released: &self.slot_released,
-        };
+        let _slot = self.scheduler.acquire(Lane::Background).await;
         eprintln!(
-            "SEEFIX Ollama slot acquired queue_wait_ms={} output_tokens={}",
+            "SEEFIX Ollama slot acquired lane=BACKGROUND queue_wait_ms={} output_tokens={}",
             queued_at.elapsed().as_millis(),
             request.tokens
         );
@@ -267,23 +248,9 @@ impl Ollama {
             .interactive_waiters
             .try_acquire()
             .map_err(|_| InteractiveError::Busy)?;
-        // Jobs register with the fair semaphore. Interactive calls can only take
-        // an available permit and never reserve a permit ahead of waiting jobs.
-        let permit = tokio::time::timeout(wait, async {
-            loop {
-                let released = self.slot_released.notified();
-                if let Ok(permit) = self.slots.try_acquire() {
-                    break permit;
-                }
-                released.await;
-            }
-        })
-        .await
-        .map_err(|_| InteractiveError::Busy)?;
-        let _slot = Slot {
-            permit: Some(permit),
-            released: &self.slot_released,
-        };
+        let _slot = tokio::time::timeout(wait, self.scheduler.acquire_idle())
+            .await
+            .map_err(|_| InteractiveError::Busy)?;
         drop(_waiting);
         self.send(request, timeout)
             .await

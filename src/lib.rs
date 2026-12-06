@@ -17,3 +17,5 @@ pub mod inspection;
 pub mod report_engine;
 mod report_planning;
 pub mod report_workers;
+
+mod inference_scheduler;
