@@ -455,7 +455,7 @@ fn distinct_urls<'a>(urls: &[&'a str]) -> Vec<&'a str> {
         .collect()
 }
 
-fn distinct_evidence(prepared: &[PreparedImage]) -> Vec<String> {
+pub fn distinct_evidence(prepared: &[PreparedImage]) -> Vec<String> {
     let mut seen = HashSet::new();
     prepared
         .iter()
@@ -466,7 +466,7 @@ fn distinct_evidence(prepared: &[PreparedImage]) -> Vec<String> {
 
 /// Build a bounded contact sheet without cropping or omitting any distinct
 /// photo. Numbered panels and neutral padding distinguish separate views.
-fn contact_sheet(
+pub fn contact_sheet(
     prepared: &[PreparedImage],
     tile_dimension: u32,
 ) -> Result<Option<(String, u32, u32)>> {
