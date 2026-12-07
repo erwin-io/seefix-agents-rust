@@ -1557,6 +1557,8 @@ pub fn apply_policy(
     reference: &Value,
     context: &scoring::Context,
 ) -> crate::report_engine::Result<()> {
+    let overview = result["visual_input_mode"] == "contact_sheet";
+    let facility = result["scope_validation"]["decision"] == "Facility Issue";
     let assessment = &mut result["assessment"];
     if assessment.is_null() {
         return Ok(());
@@ -1572,7 +1574,27 @@ pub fn apply_policy(
     let original_review = assessment["needs_review"] == true;
     let unresolved_risk = assessment["risk_verification"]["status"] == "unresolved";
     let flags = &assessment["risk_flags"];
-    let mut review = original_review;
+    // The compact model is always advisory. A complete routine finding may
+    // proceed to the API's independent exact-scope/authenticity/policy gates.
+    // Do not equate absence of a flag with safety clearance or allow reduced
+    // contact-sheet evidence, uncertainty, or missing institutional guidance
+    // to waive a review. Legacy results remain conservative.
+    let routine_candidate = facility && !overview
+        && matches!(category, "Building Fixtures and Equipment" | "Sanitation and Environmental")
+        && reference["Name"].as_str() == Some(category)
+        && reference["RequiresMaintenanceReview"] == false
+        && assessment["analysis_certainty"] == "High"
+        && assessment["field_safety_review_required"] == false
+        && assessment["risk_verification"]["status"] == "evidence_normalized"
+        && assessment["risk_verification"]["partial_evidence"] == false
+        && assessment["risk_verification"]["scope_conflict_corrected"] == false
+        && assessment["risk_verification"]["unsupported_claims"].as_array().is_some_and(Vec::is_empty)
+        && assessment["defect_findings"].as_array().is_some_and(|v| !v.is_empty())
+        && ["immediate_danger","electrical_exposure","fire_or_smoke_indicator",
+            "structural_instability_indicator","active_flooding","blocked_access_or_exit",
+            "public_access_exposure"].iter().all(|k| flags[*k] == false)
+        && matches!(normalized, Urgency::Low | Urgency::Medium);
+    let mut review = original_review && !routine_candidate;
     let mut effective = normalized;
     let mut reasons: Vec<String> = Vec::new();
     let mut raise = |urgency: Urgency, reason: String| {
@@ -1682,6 +1704,12 @@ pub fn apply_policy(
         review = true;
         reasons.push("Prompt qualified field safety review required; the advisory maintenance score is not a safety clearance.".into());
     }
+    if matches!(effective, Urgency::High | Urgency::Critical) {
+        review = true;
+    }
+    if routine_candidate && !review {
+        reasons.push("Complete high-certainty routine finding may proceed to independent API policy eligibility checks; not a safety clearance or work authorization.".into());
+    }
     if reasons.is_empty() {
         reasons.push("Model urgency already satisfies deterministic SEEFIX policy.".into());
     }
@@ -1697,7 +1725,7 @@ pub fn apply_policy(
     assessment["recommended_urgency"] = json!(effective);
     assessment["needs_review"] = json!(review);
     result["policy"] = json!({"raw_urgency":raw,"effective_urgency":effective,"policy_applied":effective != raw || review != original_review,
-        "policy_version":"facility-policy-evidence-grounded-3","reason":reasons.join(" "),"needs_review":review});
+        "policy_version":"facility-policy-evidence-grounded-4","reason":reasons.join(" "),"needs_review":review,"routine_candidate":routine_candidate && !review});
     result["priority"] = json!(priority);
     Ok(())
 }
@@ -2056,6 +2084,46 @@ mod tests {
         let fallback = "The image shows a potential facility issue classified as Structural and Surface Damage. See the visible evidence for details.";
         for incomplete in ["A crack along the", "Damage beside step No. 3", "Debris..."] {
             assert_eq!(readable_summary(incomplete, category), fallback);
+        }
+    }
+
+    #[test]
+    fn only_complete_routine_findings_with_explicit_category_guidance_can_leave_review() {
+        let input = json!({"scope_validation":{"decision":"Facility Issue"},"assessment":{
+            "category":"Building Fixtures and Equipment","analysis_certainty":"High",
+            "recommended_urgency":"Medium","needs_review":true,"field_safety_review_required":false,
+            "defect_findings":[{"component":"cabinet handle","condition":"missing handle"}],
+            "risk_flags":serde_json::to_value(Flags::default()).unwrap(),
+            "risk_verification":{"status":"evidence_normalized","partial_evidence":false,
+                "scope_conflict_corrected":false,"unsupported_claims":[]},
+            "urgency_reasons":[]
+        }});
+        let guidance = json!({"Name":"Building Fixtures and Equipment","RequiresMaintenanceReview":false,"DefaultUrgency":"Medium"});
+        let mut eligible = input.clone();
+        apply_policy(&mut eligible,&guidance,&scoring::Context::default()).unwrap();
+        assert_eq!(eligible["assessment"]["needs_review"],false);
+        assert_eq!(eligible["policy"]["routine_candidate"],true);
+        for (path, value) in [
+            ("/assessment/analysis_certainty",json!("Low")),
+            ("/assessment/risk_verification/partial_evidence",json!(true)),
+            ("/assessment/risk_verification/scope_conflict_corrected",json!(true)),
+            ("/assessment/risk_flags/blocked_access_or_exit",json!(true)),
+            ("/assessment/field_safety_review_required",json!(true)),
+            ("/assessment/category",json!("Structural and Surface Damage")),
+        ] {
+            let mut result=input.clone();
+            *result.pointer_mut(path).unwrap()=value;
+            apply_policy(&mut result,&guidance,&scoring::Context::default()).unwrap();
+            assert_eq!(result["assessment"]["needs_review"],true,"{path}");
+        }
+        let mut overview=input.clone();
+        overview["visual_input_mode"]=json!("contact_sheet");
+        apply_policy(&mut overview,&guidance,&scoring::Context::default()).unwrap();
+        assert_eq!(overview["assessment"]["needs_review"],true);
+        for reference in [json!({}),json!({"Name":"Building Fixtures and Equipment","RequiresMaintenanceReview":true}),json!({"Name":"Building Fixtures and Equipment","RequiresMaintenanceReview":false,"DefaultUrgency":"High"})] {
+            let mut result=input.clone();
+            apply_policy(&mut result,&reference,&scoring::Context::default()).unwrap();
+            assert_eq!(result["assessment"]["needs_review"],true);
         }
     }
 
