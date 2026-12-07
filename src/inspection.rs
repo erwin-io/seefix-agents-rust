@@ -5,7 +5,8 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::LazyLock};
+use regex::Regex;
 
 const SYSTEM: &str = include_str!("../sql/inspection_system.txt");
 const SCOPE: &str = include_str!("../sql/inspection_scope.txt");
@@ -14,8 +15,8 @@ const RECHECK: &str = include_str!("../sql/inspection_recheck.txt");
 const COMBINED: &str = include_str!("../sql/inspection_combined.txt");
 const MULTIPLE_PHOTOS: &str = "Assess every attached photo together; the first is the primary view. A visible issue in any photo can establish a maintenance issue. Classify the most safety-relevant issue, retain all relevant risk flags, and use photo numbers when useful. Clean or unrelated photos cannot negate a visible hazard.";
 pub const VERSION: &str = "facility-inspection-v19-category-evidence-summary";
-pub const SINGLE_PASS_VERSION: &str = "facility-inspection-v29-complete-evidence-single-request";
-pub const CONTACT_SHEET_VERSION: &str = "facility-inspection-v29-contact-sheet-complete-evidence";
+pub const SINGLE_PASS_VERSION: &str = "facility-inspection-v30-routine-poc-single-request";
+pub const CONTACT_SHEET_VERSION: &str = "facility-inspection-v30-contact-sheet-complete-evidence";
 const DISPLAY_SUMMARY_MAX_CHARS: usize = 420;
 const COMPACT_OUTPUT_TOKENS: u32 = 224;
 const COMPACT_MULTI_PHOTO_TOKENS: u32 = 256;
@@ -388,6 +389,9 @@ pub(crate) fn describes_defect(text: &str) -> bool {
         "infest",
         "contamin",
         "litter",
+        "dust",
+        "dirt",
+        "rubbish",
         "discolor",
         "shatter",
         "torn",
@@ -1552,6 +1556,59 @@ fn assemble(scope: ScopeEvidence, mut detailed: Option<Assessment>) -> Value {
     })
 }
 
+// S06 API and Agent intentionally share a narrow routine vocabulary.
+// A candidate is advisory only; the API independently checks location,
+// duplicate evidence, category skills, worker availability and readiness.
+const ROUTINE_FLAGS: [&str; 7] = [
+    "immediate_danger", "electrical_exposure", "fire_or_smoke_indicator",
+    "structural_instability_indicator", "active_flooding",
+    "blocked_access_or_exit", "public_access_exposure",
+];
+
+static ROUTINE_UNSAFE: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+    r"(?i)\b(?:electri\w*|wiring|wire|socket|fire|smoke|gas|chemical|biohazard|sewage|mold|mould|asbestos|flood\w*|structur\w*|unstable|collapse|broken glass|sharp|ceiling|roof|ladder|height|heavy|powered|motor|machinery|exit|blocked|crack\w*|leak\w*|unknown|uncertain|suspect\w*|contamin\w*|blood|wet|liquid|spill\w*|slip\w*|load-bearing|support|anchor|broken)\b"
+).unwrap());
+static CLEAN_COMPONENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:floor|desk|table|surface|bin|basket)\b").unwrap());
+static CLEAN_CONDITION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:dust\w*|dirt\w*|litter|trash|rubbish|stain\w*)\b").unwrap());
+static FIXTURE_COMPONENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:desk|table|cabinet|drawer|cupboard)\b").unwrap());
+static FIXTURE_PART: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:handle|knob|screw|fastener)\b").unwrap());
+static FIXTURE_CONDITION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:loose|missing)\b").unwrap());
+
+pub(crate) fn routine_task(a: &Value, reference: &Value) -> bool {
+    let Some(category) = a["category"].as_str() else { return false };
+    let nonblank = |key: &str| reference[key].as_str().is_some_and(|s| !s.trim().is_empty());
+    let v = &a["risk_verification"];
+    if !matches!(category, "Building Fixtures and Equipment" | "Sanitation and Environmental")
+        || reference["Name"].as_str() != Some(category)
+        || reference["RequiresMaintenanceReview"] != false
+        || !nonblank("DefaultRequiredService") || !nonblank("DefaultRequiredCapability")
+        || a["analysis_certainty"] != "High" || a["field_safety_review_required"] != false
+        || !matches!(a["recommended_urgency"].as_str(), Some("Low" | "Medium"))
+        || v["status"] != "evidence_normalized" || v["partial_evidence"] != false
+        || v["scope_conflict_corrected"] != false
+        || !v["unsupported_claims"].as_array().is_some_and(Vec::is_empty)
+        || !ROUTINE_FLAGS.iter().all(|k| a["risk_flags"][*k] == false)
+    { return false; }
+    let Some(findings) = a["defect_findings"].as_array() else { return false };
+    // One small visible finding for the first POC, never a broad repair.
+    if findings.len() != 1 { return false; }
+    findings.iter().all(|f| {
+        let (Some(p), Some(d)) = (f["component"].as_str(), f["condition"].as_str()) else { return false };
+        let detail = format!("{p} {d}");
+        let lower = d.to_ascii_lowercase();
+        if p.trim().is_empty() || d.trim().is_empty() || !describes_defect(d)
+            || ROUTINE_UNSAFE.is_match(&detail)
+            || !ROUTINE_FLAGS.iter().all(|k| f["risk_flags"][*k] == false)
+            || ["no visible", "no dust", "no dirt", "not loose", "not missing", "without", "appears to", "possibly", "may be"].iter().any(|s| lower.contains(s))
+        { return false; }
+        if category == "Sanitation and Environmental" {
+            CLEAN_COMPONENT.is_match(p) && CLEAN_CONDITION.is_match(d)
+        } else {
+            FIXTURE_COMPONENT.is_match(p) && FIXTURE_PART.is_match(p) && FIXTURE_CONDITION.is_match(d)
+        }
+    })
+}
+
 pub fn apply_policy(
     result: &mut Value,
     reference: &Value,
@@ -1574,27 +1631,11 @@ pub fn apply_policy(
     let original_review = assessment["needs_review"] == true;
     let unresolved_risk = assessment["risk_verification"]["status"] == "unresolved";
     let flags = &assessment["risk_flags"];
-    // The compact model is always advisory. A complete routine finding may
-    // proceed to the API's independent exact-scope/authenticity/policy gates.
-    // Do not equate absence of a flag with safety clearance or allow reduced
-    // contact-sheet evidence, uncertainty, or missing institutional guidance
-    // to waive a review. Legacy results remain conservative.
-    let routine_candidate = facility && !overview
-        && matches!(category, "Building Fixtures and Equipment" | "Sanitation and Environmental")
-        && reference["Name"].as_str() == Some(category)
-        && reference["RequiresMaintenanceReview"] == false
-        && assessment["analysis_certainty"] == "High"
-        && assessment["field_safety_review_required"] == false
-        && assessment["risk_verification"]["status"] == "evidence_normalized"
-        && assessment["risk_verification"]["partial_evidence"] == false
-        && assessment["risk_verification"]["scope_conflict_corrected"] == false
-        && assessment["risk_verification"]["unsupported_claims"].as_array().is_some_and(Vec::is_empty)
-        && assessment["defect_findings"].as_array().is_some_and(|v| !v.is_empty())
-        && ["immediate_danger","electrical_exposure","fire_or_smoke_indicator",
-            "structural_instability_indicator","active_flooding","blocked_access_or_exit",
-            "public_access_exposure"].iter().all(|k| flags[*k] == false)
-        && matches!(normalized, Urgency::Low | Urgency::Medium);
-    let mut review = original_review && !routine_candidate;
+    // Only a supported bounded routine finding may leave the preliminary
+    // review state. Missing, reduced-resolution, contradictory and hazardous
+    // evidence remains under human review.
+    let routine_candidate = facility && !overview && routine_task(assessment, reference);
+    let mut review = !routine_candidate;
     let mut effective = normalized;
     let mut reasons: Vec<String> = Vec::new();
     let mut raise = |urgency: Urgency, reason: String| {
@@ -1708,7 +1749,9 @@ pub fn apply_policy(
         review = true;
     }
     if routine_candidate && !review {
-        reasons.push("Complete high-certainty routine finding may proceed to independent API policy eligibility checks; not a safety clearance or work authorization.".into());
+        reasons.push("Supported routine task; eligible for independent API routing and worker checks, not safety clearance or work authorization.".into());
+    } else if review {
+        reasons.push("Human review required: task is outside the bounded routine scope, category configuration is incomplete, or visual evidence is uncertain or hazardous.".into());
     }
     if reasons.is_empty() {
         reasons.push("Model urgency already satisfies deterministic SEEFIX policy.".into());
@@ -1724,8 +1767,12 @@ pub fn apply_policy(
     }
     assessment["recommended_urgency"] = json!(effective);
     assessment["needs_review"] = json!(review);
+    assessment["routine_candidate"] = json!(routine_candidate && !review);
+    if routine_candidate && !review {
+        assessment["follow_up_questions"] = json!([]);
+    }
     result["policy"] = json!({"raw_urgency":raw,"effective_urgency":effective,"policy_applied":effective != raw || review != original_review,
-        "policy_version":"facility-policy-evidence-grounded-4","reason":reasons.join(" "),"needs_review":review,"routine_candidate":routine_candidate && !review});
+        "policy_version":"facility-policy-routine-poc-5","reason":reasons.join(" "),"needs_review":review,"routine_candidate":routine_candidate && !review});
     result["priority"] = json!(priority);
     Ok(())
 }
@@ -2092,13 +2139,13 @@ mod tests {
         let input = json!({"scope_validation":{"decision":"Facility Issue"},"assessment":{
             "category":"Building Fixtures and Equipment","analysis_certainty":"High",
             "recommended_urgency":"Medium","needs_review":true,"field_safety_review_required":false,
-            "defect_findings":[{"component":"cabinet handle","condition":"missing handle"}],
+            "defect_findings":[{"component":"cabinet handle","condition":"missing handle","risk_flags":serde_json::to_value(Flags::default()).unwrap()}],
             "risk_flags":serde_json::to_value(Flags::default()).unwrap(),
             "risk_verification":{"status":"evidence_normalized","partial_evidence":false,
                 "scope_conflict_corrected":false,"unsupported_claims":[]},
             "urgency_reasons":[]
         }});
-        let guidance = json!({"Name":"Building Fixtures and Equipment","RequiresMaintenanceReview":false,"DefaultUrgency":"Medium"});
+        let guidance = json!({"Name":"Building Fixtures and Equipment","RequiresMaintenanceReview":false,"DefaultUrgency":"Medium","DefaultRequiredService":"Small furniture fittings","DefaultRequiredCapability":"General maintenance"});
         let mut eligible = input.clone();
         apply_policy(&mut eligible,&guidance,&scoring::Context::default()).unwrap();
         assert_eq!(eligible["assessment"]["needs_review"],false);
@@ -2125,6 +2172,43 @@ mod tests {
             apply_policy(&mut result,&reference,&scoring::Context::default()).unwrap();
             assert_eq!(result["assessment"]["needs_review"],true);
         }
+    }
+
+    #[test]
+    fn s07_routine_assessment_contract_and_hazard_review() {
+        let response = |category: &str, component: &str, condition: &str, certainty: &str| {
+            json!({"message":{"content":json!({
+                "c":category,"q":certainty,"e":[{"p":component,"d":condition}]
+            }).to_string()},"done_reason":"stop"})
+        };
+        let reference = json!({"Name":"Sanitation and Environmental","RequiresMaintenanceReview":false,
+            "DefaultUrgency":"Medium","DefaultRequiredService":"Routine cleaning","DefaultRequiredCapability":"General cleaning"});
+        let parsed=compact_candidate(&response("sanitation","desk surface","ordinary dust","High")).unwrap();
+        let mut routine=assemble(parsed.scope, parsed.assessment);
+        apply_policy(&mut routine,&reference,&scoring::Context::default()).unwrap();
+        assert_eq!(routine["assessment"]["category"],"Sanitation and Environmental");
+        assert_eq!(routine["assessment"]["recommended_urgency"],"Medium");
+        assert_eq!(routine["assessment"]["needs_review"],false);
+        assert_eq!(routine["assessment"]["routine_candidate"],true);
+        let p=crate::report_planning::plan(&routine["assessment"],&json!({"category":reference}));
+        assert_eq!((p.crew_min,p.crew_max),(1,1));
+        for (category,component,condition,certainty) in [
+            ("sanitation","desk surface","ordinary dust","Low"),
+            ("sanitation","floor surface","dust and exposed electrical wiring","High"),
+            ("sanitation","floor surface","dust and unknown liquid","High"),
+            ("fixtures","table support screw","loose screw","High"),
+        ] {
+            let parsed=compact_candidate(&response(category,component,condition,certainty)).unwrap();
+            let mut result=assemble(parsed.scope,parsed.assessment);
+            apply_policy(&mut result,&reference,&scoring::Context::default()).unwrap();
+            assert_eq!(result["assessment"]["needs_review"],true, "{condition}");
+            assert_ne!(result["assessment"]["routine_candidate"],true);
+        }
+        let parsed=compact_candidate(&response("structural","stairway edge","collapsed concrete and unprotected drop","High")).unwrap();
+        let mut critical=assemble(parsed.scope,parsed.assessment);
+        apply_policy(&mut critical,&reference,&scoring::Context::default()).unwrap();
+        assert_eq!(critical["assessment"]["recommended_urgency"],"Critical");
+        assert_eq!(critical["assessment"]["needs_review"],true);
     }
 
     #[test]

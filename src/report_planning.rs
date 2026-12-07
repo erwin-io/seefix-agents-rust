@@ -18,7 +18,9 @@ pub(crate) struct Planning {
 }
 impl Planning {
     pub fn note(&self) -> &'static str {
-        if self.inspection_only {
+        if self.crew_basis == "bounded_routine_poc_allowance" {
+            "One-person scheduling allowance for the single supported routine task only; not a measured repair estimate or safe staffing certification. Stop and request review if actual work requires more time, people, equipment or safety controls."
+        } else if self.inspection_only {
             "Estimates are an initial inspection/coordination planning allowance only, not a repair estimate, safe staffing minimum, or authorization to enter the hazard area. Confirm actual repair hours, crew, qualifications and schedule after field inspection; do not delay urgent safety response."
         } else {
             "Labor and crew are preliminary category planning references or scheduling allowances, not photo-derived measurements or safe staffing requirements. Maintenance Office must confirm the actual scope, qualifications, crew and schedule after field inspection."
@@ -63,6 +65,24 @@ pub(crate) fn plan(a: &Value, knowledge: &Value) -> Planning {
             crew_basis: "initial_inspection_allowance",
             duration_basis: "deferred_pending_field_inspection",
             inspection_only: true,
+        };
+    }
+    // Do not reuse broad category crew history as a requirement for a single
+    // narrow routine task. A one-person allowance is an explicit limited
+    // scope, not a reduced estimate for a larger repair.
+    if a["routine_candidate"] == true && a["needs_review"] == false
+        && crate::inspection::routine_task(a, &knowledge["category"]) {
+        return Planning {
+            labor_min: 0.25,
+            labor_max: 1.0,
+            crew_min: 1,
+            crew_max: 1,
+            duration_min: None,
+            duration_max: None,
+            labor_basis: "bounded_routine_poc_allowance",
+            crew_basis: "bounded_routine_poc_allowance",
+            duration_basis: "deferred_pending_actual_work",
+            inspection_only: false,
         };
     }
     let labor_history = &knowledge["labor"];

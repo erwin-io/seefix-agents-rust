@@ -1,0 +1,21 @@
+name: S07 routine AI contract
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/inspection.rs'
+      - 'src/report_planning.rs'
+      - 'src/draft.rs'
+      - 'sql/inspection_combined.txt'
+      - '.github/workflows/s07-routine-contract.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  routine-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Targeted routine assessment, draft and safety exception
+        run: cargo test --locked --lib s07_routine -- --nocapture

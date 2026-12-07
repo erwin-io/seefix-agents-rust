@@ -8,7 +8,7 @@ use sqlx::Row;
 use std::collections::HashSet;
 use uuid::Uuid;
 
-const VERSION: &str = "maintenance-request-v4-planning-grounded";
+const VERSION: &str = "maintenance-request-v5-routine-poc-grounded";
 
 #[derive(Serialize)]
 struct Draft {
@@ -156,7 +156,7 @@ pub async fn generate(
         "generationMode":"defect_grounded","sourceModelId":model_id,
         "sourceAssessmentPromptVersion":result["prompt_version"],"maintenanceRequestPromptVersion":VERSION,
         "rawUrgency":policy["raw_urgency"],"effectiveUrgency":policy["effective_urgency"],
-        "policyReason":policy["reason"],"visibleEvidence":defect_observations(a),"defectFindings":a["defect_findings"],"riskFlags":a["risk_flags"],"riskVerification":a["risk_verification"],
+        "policyReason":policy["reason"],"routineCandidate":a["routine_candidate"],"visibleEvidence":defect_observations(a),"defectFindings":a["defect_findings"],"riskFlags":a["risk_flags"],"riskVerification":a["risk_verification"],
         "laborEstimateBasis":planning.labor_basis,
         "manpowerEstimateBasis":planning.crew_basis,
         "durationEstimateBasis":planning.duration_basis,
@@ -358,7 +358,15 @@ fn grounded_draft(
             safety.push_str(&guidance);
         }
     }
-    let mut scope = if facts.is_empty() {
+    let bounded_routine = planning.crew_basis == "bounded_routine_poc_allowance";
+    let mut scope = if bounded_routine {
+        let task = if category == "Sanitation and Environmental" {
+            "Clean ordinary non-hazardous surface dirt or collect ordinary litter in the reported area."
+        } else {
+            "Inspect the reported loose or missing non-load-bearing furniture handle, knob, screw or fastener and adjust or replace only that small fitting if safe."
+        };
+        format!("{task} Visible finding: {}. Stop and request review if the actual condition, scope, resources or safety needs differ.", facts.join("; "))
+    } else if facts.is_empty() {
         "Inspect the reported facility concern and establish a verified defect scope before proposing repair. No specific component is confirmed for repair by the available observations.".to_owned()
     } else {
         format!("Inspect and confirm these reported visible defects: {}. Determine the extent and affected components on site, then perform only Maintenance Office-approved corrective work. Do not include surrounding intact items. Document actual work and verify the condition before closure.", facts.join("; "))
@@ -366,7 +374,7 @@ fn grounded_draft(
     scope.push_str(" ");
     scope.push_str(planning.note());
     Draft {
-        required_service: primary.map(|fact|format!("Inspection and corrective maintenance of reported defect — {fact}.")).unwrap_or_else(||format!("Qualified inspection of reported {category} concern; confirm corrective scope.")),
+        required_service: if bounded_routine { text("DefaultRequiredService").expect("routine category service is required") } else { primary.map(|fact|format!("Inspection and corrective maintenance of reported defect — {fact}.")).unwrap_or_else(||format!("Qualified inspection of reported {category} concern; confirm corrective scope.")) },
         required_capability: text("DefaultRequiredCapability").unwrap_or_else(||format!("Qualified maintenance capability for {category}, including inspection and authorized corrective work.")),
         scope_of_work: scope,
         safety_requirements: Some(safety),
@@ -381,6 +389,27 @@ fn grounded_draft(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn s07_routine_draft_matches_s06_contract() {
+        let flags=serde_json::json!({"immediate_danger":false,"electrical_exposure":false,"fire_or_smoke_indicator":false,"structural_instability_indicator":false,"active_flooding":false,"blocked_access_or_exit":false,"public_access_exposure":false});
+        let reference=json!({"Name":"Sanitation and Environmental","RequiresMaintenanceReview":false,"DefaultUrgency":"Medium","DefaultRequiredService":"Routine cleaning","DefaultRequiredCapability":"General cleaning"});
+        let mut result=json!({"scope_validation":{"decision":"Facility Issue"},"assessment":{
+            "category":"Sanitation and Environmental","recommended_urgency":"Medium","analysis_certainty":"High","needs_review":true,
+            "field_safety_review_required":false,"risk_flags":flags,"defect_findings":[{"component":"desk surface","condition":"ordinary dust","risk_flags":flags}],
+            "risk_verification":{"status":"evidence_normalized","partial_evidence":false,"scope_conflict_corrected":false,"unsupported_claims":[]},"urgency_reasons":[]
+        }});
+        crate::inspection::apply_policy(&mut result,&reference,&crate::scoring::Context::default()).unwrap();
+        let a=&result["assessment"];
+        let planning=crate::report_planning::plan(a,&json!({"category":reference}));
+        let draft=grounded_draft(a,"Sanitation and Environmental",&reference,&planning);
+        assert_eq!(a["needs_review"],false);
+        assert_eq!(draft.required_service,"Routine cleaning");
+        assert_eq!(draft.required_capability,"General cleaning");
+        assert_eq!((draft.estimated_manpower_min,draft.estimated_manpower_max),(Some(1),Some(1)));
+        assert_eq!((planning.labor_min,planning.labor_max),(0.25,1.0));
+        assert!(draft.scope_of_work.contains("ordinary dust") && draft.scope_of_work.contains("Stop and request review"));
+    }
 
     #[test]
     fn stair_anchorage_draft_only_repairs_verified_damage_and_has_inspection_allowance() {
