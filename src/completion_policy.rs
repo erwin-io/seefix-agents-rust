@@ -104,26 +104,30 @@ impl Model {
     }
 
     pub fn enforce_human_authority(mut self) -> Self {
-        self.summary = normalize(&self.summary);
-        if !self.summary.to_lowercase().contains(&REVIEW.to_lowercase()) {
-            let body: String = self
-                .summary
-                .chars()
-                .take(500 - REVIEW.chars().count() - 2)
-                .collect();
-            let body = body.trim_end_matches([' ', ',', '.', ';']);
-            self.summary = if body.is_empty() {
-                REVIEW.to_owned()
-            } else {
-                format!("{body}. {REVIEW}")
-            };
-        }
-        self.summary = self.summary.chars().take(500).collect();
+        let normalized = normalize(&self.summary);
+        let body = normalized.replace(REVIEW, "");
+        let (body, mut incomplete) =
+            crate::model_json::complete_prefix(&body, 500 - REVIEW.chars().count() - 1);
+        self.summary = if body.is_empty() {
+            incomplete = true;
+            format!("The visual narrative is incomplete. {REVIEW}")
+        } else {
+            format!("{body} {REVIEW}")
+        };
         self.observed_changes = self
             .observed_changes
             .into_iter()
             .filter(|item| !item.trim().is_empty())
-            .map(|item| normalize(&item).chars().take(300).collect())
+            .filter_map(|item| {
+                let normalized = normalize(&item);
+                if crate::model_json::dangling_end(&normalized)
+                    || normalized.ends_with("...") || normalized.ends_with('…')
+                    || normalized.chars().count() > 300 {
+                    incomplete = true;
+                    return None;
+                }
+                Some(normalized)
+            })
             .take(8)
             .collect();
         self.limitations = self
@@ -138,6 +142,16 @@ impl Model {
             .any(|item| item.to_lowercase().contains("final completion"))
         {
             self.limitations.truncate(7);
+            self.limitations.push(LIMITATION.to_owned());
+        }
+        if incomplete {
+            // A damaged narrative cannot establish full disappearance. Keep the
+            // original positive/negative observations but require independent review.
+            self.insufficient_completion_image = true;
+            self.visible_issue_no_longer_observed = false;
+            self.limitations.truncate(6);
+            self.limitations.retain(|item| item != LIMITATION);
+            self.limitations.push("The model narrative was incomplete; independently compare the original before and after photographs.".to_owned());
             self.limitations.push(LIMITATION.to_owned());
         }
         // Inconsistent or incomplete evidence cannot be an affirmative disappearance observation.
@@ -166,6 +180,29 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipped_completion_narrative_cannot_authorize_disappearance() {
+        let model = Model {
+            visible_issue_improved: true,
+            visible_issue_no_longer_observed: true,
+            visible_issue_still_present: false,
+            insufficient_completion_image: false,
+            additional_visible_concern: false,
+            summary: "The wall surface appears improved. The area is covered, and the exposed.".into(),
+            observed_changes: vec!["The original defect appears improved".into(),
+                "The original defect with a visible".into()],
+            limitations: vec![],
+            needs_maintenance_supervisor_review: false,
+        }.enforce_human_authority();
+        assert_eq!(model.visual_result(), "INSUFFICIENT_IMAGE");
+        assert!(model.needs_maintenance_supervisor_review);
+        assert!(!model.visible_issue_no_longer_observed);
+        assert!(model.visible_issue_improved);
+        assert_eq!(model.summary, format!("The wall surface appears improved. {REVIEW}"));
+        assert_eq!(model.observed_changes, vec!["The original defect appears improved"]);
+        assert!(model.limitations.iter().any(|s| s.contains("narrative was incomplete")));
+    }
 
     #[test]
     fn visible_improvement_does_not_waive_human_acceptance() {

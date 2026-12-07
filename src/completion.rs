@@ -24,7 +24,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 const PROMPT: &str = include_str!("../sql/completion_prompt.txt");
-const PROMPT_VERSION: &str = "facility-completion-v6-all-original-photos";
+const PROMPT_VERSION: &str = "facility-completion-v7-complete-narrative";
 type AssessmentError = Box<dyn Error + Send + Sync>;
 
 pub struct Worker {

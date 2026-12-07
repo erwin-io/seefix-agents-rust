@@ -77,6 +77,64 @@ fn close_open_containers(text: &str) -> String {
     output
 }
 
+
+// Text cleanup is deliberately conservative: it cannot infer new visual facts.
+// Do not treat a period appended by a model as proof of a completed clause.
+pub(crate) fn dangling_end(text: &str) -> bool {
+    let text = text.trim().trim_end_matches(['.', ',', ';', ':', '!', '?', '"', '”']).trim_end();
+    let lower = text.to_ascii_lowercase();
+    matches!(lower.split_whitespace().next_back().unwrap_or(""),
+        "a" | "an" | "the" | "and" | "or" | "of" | "with" | "to" | "in" |
+        "on" | "for" | "is" | "are" | "be" | "that" | "which" | "from" |
+        "showing" | "including" | "revealing" | "indicating" | "exposing" |
+        "suggesting" | "such" | "as")
+        || ["and the exposed", "and the visible", "and the damaged"]
+            .iter().any(|tail| lower.ends_with(tail))
+}
+
+// Salvage only a known empty trailing connector; never discard a named
+// component or a concrete hazard to make an observation look complete.
+pub(crate) fn trim_empty_clause(text: &str) -> &str {
+    let text = text.trim().trim_end_matches(['.', ',', ';', ':', '!', '?']).trim_end();
+    let lower = text.to_ascii_lowercase();
+    for tail in [", showing", ", including", ", revealing", ", indicating",
+                 ", exposing", ", suggesting"] {
+        if lower.ends_with(tail) {
+            return text[..text.len()-tail.len()].trim_end();
+        }
+    }
+    text
+}
+
+// Use complete sentence boundaries, respecting decimal points and common
+// abbreviations. Return whether any text had to be omitted.
+pub(crate) fn complete_prefix(text: &str, max: usize) -> (String, bool) {
+    let text = text.trim();
+    let mut end = 0;
+    let mut start = 0;
+    for (index, mark) in text.match_indices(['.', '!', '?']) {
+        let tail = &text[index + mark.len()..];
+        if !tail.is_empty() && !tail.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let sentence = text[start..index].trim();
+        let word = sentence.split_whitespace().next_back().unwrap_or_default();
+        if mark == "." && (word.ends_with('.') ||
+            (word.len()==1 && word.as_bytes()[0].is_ascii_alphabetic()) ||
+            ["e.g","i.e","etc","no","dr","mr","ms","mrs","st","vs"]
+                .iter().any(|a| word.eq_ignore_ascii_case(a))) {
+            continue;
+        }
+        let next = index + mark.len();
+        if sentence.is_empty() || dangling_end(sentence) || text[..next].chars().count() > max {
+            break;
+        }
+        end = next;
+        start = next;
+    }
+    (text[..end].trim().to_owned(), !text[end..].trim().is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

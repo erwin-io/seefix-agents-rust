@@ -14,8 +14,8 @@ const RECHECK: &str = include_str!("../sql/inspection_recheck.txt");
 const COMBINED: &str = include_str!("../sql/inspection_combined.txt");
 const MULTIPLE_PHOTOS: &str = "Assess every attached photo together; the first is the primary view. A visible issue in any photo can establish a maintenance issue. Classify the most safety-relevant issue, retain all relevant risk flags, and use photo numbers when useful. Clean or unrelated photos cannot negate a visible hazard.";
 pub const VERSION: &str = "facility-inspection-v19-category-evidence-summary";
-pub const SINGLE_PASS_VERSION: &str = "facility-inspection-v28-category-evidence-single-request";
-pub const CONTACT_SHEET_VERSION: &str = "facility-inspection-v28-contact-sheet-category-evidence";
+pub const SINGLE_PASS_VERSION: &str = "facility-inspection-v29-complete-evidence-single-request";
+pub const CONTACT_SHEET_VERSION: &str = "facility-inspection-v29-contact-sheet-complete-evidence";
 const DISPLAY_SUMMARY_MAX_CHARS: usize = 420;
 const COMPACT_OUTPUT_TOKENS: u32 = 224;
 const COMPACT_MULTI_PHOTO_TOKENS: u32 = 256;
@@ -140,7 +140,7 @@ fn readable_summary(summary: &str, category: &str) -> String {
             continue;
         }
         let finished = &text[..text.len() - tail.len()];
-        if within(finished, 5, 240) {
+        if within(finished, 5, 240) && !model_json::dangling_end(finished) {
             return finished.to_owned();
         }
     }
@@ -181,7 +181,7 @@ fn informative_summary(summary: &str, category: &str, evidence: &[String]) -> St
     let mut additional = Vec::<String>::new();
     for observation in evidence {
         let text = observation.split_whitespace().collect::<Vec<_>>().join(" ");
-        if text.is_empty() || text.ends_with("...") || text.ends_with('…') {
+        if text.is_empty() || text.ends_with("...") || text.ends_with('…') || model_json::dangling_end(&text) {
             continue;
         }
         let text = text.trim_end_matches(['.', ',', ';', ':', '!', '?']).trim();
@@ -446,6 +446,9 @@ fn parse_findings(entries: &[Value]) -> (Vec<DefectFinding>, bool) {
             }
             let component = observation(&entry["p"]).filter(|s| within(s, 2, 75))?;
             let condition = observation(&entry["d"])?;
+            if entry["d"].as_str().is_some_and(model_json::dangling_end) {
+                partial = true;
+            }
             let risk_flags = if entry.get("r").is_some() {
                 compact_flags(&entry["r"])?
             } else {
@@ -524,8 +527,8 @@ fn observation(value: &Value) -> Option<String> {
     if !within(&text, 2, 100) || text.ends_with("...") || text.ends_with('…') {
         return None;
     }
-    let text = text.trim_end_matches(['.', ',', ';', ':', '!', '?']).trim();
-    if text.is_empty()
+    let text = model_json::trim_empty_clause(&text);
+    if text.is_empty() || model_json::dangling_end(text)
         || matches!(
             text.split_whitespace()
                 .next_back()?

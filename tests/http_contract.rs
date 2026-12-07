@@ -1005,3 +1005,77 @@ async fn openapi_exposes_the_python_route_contract() {
             .is_some()
     );
 }
+
+
+// Synthetic pixel fixtures exercise real decoding, deduplication, contact-sheet
+// encoding, one-request inference and shared admission. The model is mocked:
+// this verifies software behavior, not visual accuracy or laptop performance.
+#[tokio::test]
+async fn generated_multi_photo_batches_and_overlapping_jobs_preserve_hazard_evidence() {
+    use axum::{routing::post, Json, Router};
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use image::{ImageFormat, Rgb, RgbImage};
+    use seefix_agents_rust::{image_processing::prepare_image, report_engine::{contact_sheet, distinct_evidence}, scoring::Context};
+    use std::{io::Cursor, sync::atomic::{AtomicUsize, Ordering}};
+    let photos: Vec<_> = (0..5u8).map(|i| {
+        let pixels = RgbImage::from_fn(96, 64, |x, y| Rgb([i * 40 + 20, (x * 2) as u8, (y * 3) as u8]));
+        let mut buffer = Cursor::new(Vec::new());
+        pixels.write_to(&mut buffer, ImageFormat::Png).unwrap();
+        prepare_image(buffer.get_ref(), 10_000_000, 384).unwrap()
+    }).collect();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let active = Arc::new(AtomicUsize::new(0));
+    let requests = calls.clone();
+    let running = active.clone();
+    let mock = Router::new().route("/api/chat", post(move |Json(body): Json<Value>| {
+        let calls = requests.clone();
+        let active = running.clone();
+        async move {
+            assert_eq!(active.fetch_add(1, Ordering::SeqCst), 0, "one-slot scheduler overlapped model calls");
+            calls.fetch_add(1, Ordering::SeqCst);
+            let images = body["messages"][1]["images"].as_array().unwrap();
+            assert_eq!(images.len(), 1);
+            let decoded = STANDARD.decode(images[0].as_str().unwrap()).unwrap();
+            assert!(image::load_from_memory(&decoded).is_ok());
+            let prompt = body["messages"][1]["content"].as_str().unwrap();
+            assert!(prompt.contains("Inspect every numbered panel"));
+            assert_eq!(body["options"]["num_predict"], 256);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            active.fetch_sub(1, Ordering::SeqCst);
+            Json(json!({"done_reason":"stop","message":{"content":json!({
+                "c":"structural","q":"High","e":[
+                    {"p":"stair flight","d":"rubble covers several steps"},
+                    {"p":"wall","d":"missing plaster, showing"}
+                ]
+            }).to_string()}}))
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async { axum::serve(listener, mock).await.unwrap() });
+    let ollama = Arc::new(Ollama::new(url, "fixture".into(), 1, Duration::from_secs(5)).unwrap());
+    let mut jobs = Vec::new();
+    for count in 2..=5 {
+        let images = distinct_evidence(&photos[..count]);
+        assert_eq!(images.len(), count);
+        let (sheet, _, _) = contact_sheet(&photos[..count], 256).unwrap().unwrap();
+        let ollama = ollama.clone();
+        jobs.push(tokio::spawn(async move {
+            let mut result = inspection::infer_with_overview(
+                &ollama, &images, &json!({}), 4096, 768, "15m", true, Some(&sheet)
+            ).await.unwrap();
+            inspection::apply_policy(&mut result, &json!({}), &Context::default()).unwrap();
+            assert_eq!(result["visual_input_mode"], "contact_sheet");
+            assert_eq!(result["assessment"]["recommended_urgency"], "High");
+            assert_eq!(result["assessment"]["risk_flags"]["blocked_access_or_exit"], true);
+            assert_eq!(result["assessment"]["field_safety_review_required"], true);
+            assert_eq!(result["assessment"]["risk_verification"]["partial_evidence"], true);
+            assert!(!result["assessment"]["summary"].as_str().unwrap().contains("showing"));
+            assert!(result["assessment"]["observed_evidence"].to_string().contains("missing plaster"));
+        }));
+    }
+    for job in jobs { job.await.unwrap(); }
+    server.abort();
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert_eq!(active.load(Ordering::SeqCst), 0);
+}
