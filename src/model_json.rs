@@ -88,7 +88,7 @@ pub(crate) fn dangling_end(text: &str) -> bool {
         "on" | "for" | "is" | "are" | "be" | "that" | "which" | "from" |
         "showing" | "including" | "revealing" | "indicating" | "exposing" |
         "suggesting" | "such" | "as")
-        || ["and the exposed", "and the visible", "and the damaged"]
+        || ["and the exposed", "and the visible", "and the damaged", "with a visible", "with an exposed", "with a damaged"]
             .iter().any(|tail| lower.ends_with(tail))
 }
 
