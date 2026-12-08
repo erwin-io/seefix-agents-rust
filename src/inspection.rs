@@ -15,8 +15,8 @@ const RECHECK: &str = include_str!("../sql/inspection_recheck.txt");
 const COMBINED: &str = include_str!("../sql/inspection_combined.txt");
 const MULTIPLE_PHOTOS: &str = "Assess every attached photo together; the first is the primary view. A visible issue in any photo can establish a maintenance issue. Classify the most safety-relevant issue, retain all relevant risk flags, and use photo numbers when useful. Clean or unrelated photos cannot negate a visible hazard.";
 pub const VERSION: &str = "facility-inspection-v19-category-evidence-summary";
-pub const SINGLE_PASS_VERSION: &str = "facility-inspection-v30-routine-poc-single-request";
-pub const CONTACT_SHEET_VERSION: &str = "facility-inspection-v30-contact-sheet-complete-evidence";
+pub const SINGLE_PASS_VERSION: &str = "facility-inspection-v31-visible-fixture-defects";
+pub const CONTACT_SHEET_VERSION: &str = "facility-inspection-v31-contact-sheet-visible-fixture-defects";
 const DISPLAY_SUMMARY_MAX_CHARS: usize = 420;
 const COMPACT_OUTPUT_TOKENS: u32 = 224;
 const COMPACT_MULTI_PHOTO_TOKENS: u32 = 256;
@@ -408,6 +408,14 @@ pub(crate) fn describes_defect(text: &str) -> bool {
         "unsecured",
         "unprotected",
         "missing cover",
+        "lid absent",
+        "lid is absent",
+        "cover absent",
+        "cover is absent",
+        "without its lid",
+        "without a lid",
+        "without its cover",
+        "without a cover",
         "bare wire",
         "unstable",
         "tilt",
@@ -668,6 +676,7 @@ fn compact_candidate(response: &Value) -> std::result::Result<CompactCandidate, 
         .filter(|q| matches!(*q, "Low" | "Medium" | "High"))
         .unwrap_or("Low");
     if findings.is_empty() {
+        eprintln!("SEEFIX compact evidence rejected entries={} partial={} category={} certainty={}", entries.len(), partial, if compact_category(raw_category).is_some() { raw_category } else if matches!(raw_category, "none" | "unrelated" | "unclear") { raw_category } else { "unknown" }, confidence);
         // A valid but ambiguous first pass goes to human review rather than
         // re-encoding the original images. Never declare an ambiguous photo
         // safe, invent a repair, or silently classify a conflicting label.
@@ -2032,6 +2041,39 @@ mod tests {
         ] {
             assert!(describes_defect(defect), "{defect}");
         }
+    }
+
+    #[test]
+    fn restroom_visible_fixture_defects_are_not_an_insufficient_image() {
+        // Synthetic model output illustrating the reported photo, not a live
+        // model response. Do not infer a leak or structural instability.
+        let reply = json!({"message":{"content":json!({
+            "c":"fixtures","q":"Medium","e":[
+                {"p":"toilet cistern","d":"lid is absent"},
+                {"p":"wall behind urinals","d":"missing wall material"},
+                {"p":"restroom floor","d":"scattered debris and damaged surface"}
+            ]
+        }).to_string()},"done_reason":"stop"});
+        let parsed = compact_candidate(&reply).unwrap();
+        assert_eq!(parsed.scope.decision(), "Facility Issue");
+        let mut result = assemble(parsed.scope, parsed.assessment);
+        apply_policy(&mut result, &json!({"Name":"Building Fixtures and Equipment","DefaultUrgency":"Medium","RequiresMaintenanceReview":false,"DefaultRequiredService":"Small furniture fittings","DefaultRequiredCapability":"General maintenance"}), &scoring::Context::default()).unwrap();
+        assert_eq!(result["assessment"]["needs_review"], true);
+        assert_eq!(result["assessment"]["routine_candidate"], false);
+        assert_eq!(result["assessment"]["risk_flags"]["active_flooding"], false);
+        assert_eq!(result["assessment"]["risk_flags"]["structural_instability_indicator"], false);
+        assert_eq!(result["assessment"]["defect_findings"].as_array().unwrap().len(), 3);
+        for intact in ["white cistern lid visible", "intact toilet", "no visible damage"] {
+            assert!(!describes_defect(intact), "{intact}");
+        }
+    }
+
+    #[test]
+    fn active_compact_prompt_includes_restroom_and_routine_cleaning_guidance() {
+        assert!(COMBINED.contains("restroom and washroom"));
+        assert!(COMBINED.contains("Exposed plumbing alone is not proof"));
+        assert!(COMBINED.contains("minor dry spills"));
+        assert!(COMBINED.contains("Do not invent defects in an intact restroom"));
     }
 
     #[test]
