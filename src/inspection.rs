@@ -15,10 +15,10 @@ const RECHECK: &str = include_str!("../sql/inspection_recheck.txt");
 const COMBINED: &str = include_str!("../sql/inspection_combined.txt");
 const MULTIPLE_PHOTOS: &str = "Assess every attached photo together; the first is the primary view. A visible issue in any photo can establish a maintenance issue. Classify the most safety-relevant issue, retain all relevant risk flags, and use photo numbers when useful. Clean or unrelated photos cannot negate a visible hazard.";
 pub const VERSION: &str = "facility-inspection-v19-category-evidence-summary";
-pub const SINGLE_PASS_VERSION: &str = "facility-inspection-v33-multi-defect-evidence";
-pub const CONTACT_SHEET_VERSION: &str = "facility-inspection-v33-contact-sheet-multi-defect-evidence";
+pub const SINGLE_PASS_VERSION: &str = "facility-inspection-v34-compact-multi-defect";
+pub const CONTACT_SHEET_VERSION: &str = "facility-inspection-v34-contact-sheet-compact-multi-defect";
 const DISPLAY_SUMMARY_MAX_CHARS: usize = 420;
-const COMPACT_OUTPUT_TOKENS: u32 = 288;
+const COMPACT_OUTPUT_TOKENS: u32 = 256;
 const COMPACT_MULTI_PHOTO_TOKENS: u32 = 320;
 const MAX_COMPACT_FINDINGS: usize = 4;
 
@@ -1433,7 +1433,7 @@ pub async fn infer_with_overview(
     };
     if single_pass {
         let mut compact_messages = overview_messages(COMBINED, true);
-        compact_messages[0]["content"]=json!("Inspect the entire scene and all panels. Prioritize concrete observations of access obstruction and serious damage, then minor defects. Classify missing or broken toilet, urinal, cistern or flush parts as plumbing/water, damaged walls or floors as structural/surface, and ordinary dirt or litter as sanitation. A restroom is not a sanitation defect merely because it is a restroom. Record separate visible defects without repeating the component name or inventing hidden malfunctions. Return only requested JSON; never certify safety.");
+        compact_messages[0]["content"]=json!("Inspect all visible areas. Report distinct physical defects, not room types or inferred failures. Return the requested JSON only; never certify safety.");
         let budget = if images.len() > 1 {
             COMPACT_MULTI_PHOTO_TOKENS
         } else {
