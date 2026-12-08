@@ -15,11 +15,12 @@ const RECHECK: &str = include_str!("../sql/inspection_recheck.txt");
 const COMBINED: &str = include_str!("../sql/inspection_combined.txt");
 const MULTIPLE_PHOTOS: &str = "Assess every attached photo together; the first is the primary view. A visible issue in any photo can establish a maintenance issue. Classify the most safety-relevant issue, retain all relevant risk flags, and use photo numbers when useful. Clean or unrelated photos cannot negate a visible hazard.";
 pub const VERSION: &str = "facility-inspection-v19-category-evidence-summary";
-pub const SINGLE_PASS_VERSION: &str = "facility-inspection-v32-fixture-category-correction";
-pub const CONTACT_SHEET_VERSION: &str = "facility-inspection-v32-contact-sheet-fixture-category-correction";
+pub const SINGLE_PASS_VERSION: &str = "facility-inspection-v33-multi-defect-evidence";
+pub const CONTACT_SHEET_VERSION: &str = "facility-inspection-v33-contact-sheet-multi-defect-evidence";
 const DISPLAY_SUMMARY_MAX_CHARS: usize = 420;
-const COMPACT_OUTPUT_TOKENS: u32 = 224;
-const COMPACT_MULTI_PHOTO_TOKENS: u32 = 256;
+const COMPACT_OUTPUT_TOKENS: u32 = 288;
+const COMPACT_MULTI_PHOTO_TOKENS: u32 = 320;
+const MAX_COMPACT_FINDINGS: usize = 4;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -279,6 +280,8 @@ fn floor(category: &str) -> Option<Urgency> {
 struct DefectFinding {
     component: String,
     condition: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    category_hint: Option<String>,
     risk_flags: Flags,
 }
 
@@ -288,12 +291,13 @@ fn compact_schema() -> Value {
         "properties":{
             "c":{"type":"string","enum":["electrical","structural","water","access","fixtures","sanitation","grounds","uncertain","none","unrelated","unclear"]},
             "q":{"type":"string","enum":["Low","Medium","High"]},
-            "e":{"type":"array","minItems":0,"maxItems":3,"items":{
+            "e":{"type":"array","minItems":0,"maxItems":MAX_COMPACT_FINDINGS,"items":{
                 "type":"object","additionalProperties":false,
                 "properties":{
                     "p":{"type":"string","maxLength":75},
-                    "d":{"type":"string","maxLength":100}
-                },"required":["p","d"]
+                    "d":{"type":"string","maxLength":100},
+                    "c":{"type":"string","enum":["electrical","structural","water","access","fixtures","sanitation","grounds","uncertain"]}
+                },"required":["p","d","c"]
             }}
         },
         "required":["e","c","q"]
@@ -446,13 +450,13 @@ fn finding_text(finding: &DefectFinding) -> String {
 fn parse_findings(entries: &[Value]) -> (Vec<DefectFinding>, bool) {
     let mut findings: Vec<DefectFinding> = Vec::new();
     let mut partial = false;
-    for entry in entries.iter().take(3) {
+    for entry in entries.iter().take(MAX_COMPACT_FINDINGS) {
         let parsed = (|| {
             let obj = entry.as_object()?;
             if !["p", "d"].iter().all(|key| obj.contains_key(*key))
                 || obj
                     .keys()
-                    .any(|key| !matches!(key.as_str(), "p" | "d" | "r"))
+                    .any(|key| !matches!(key.as_str(), "p" | "d" | "r" | "c"))
             {
                 return None;
             }
@@ -476,6 +480,7 @@ fn parse_findings(entries: &[Value]) -> (Vec<DefectFinding>, bool) {
             Some(Some(DefectFinding {
                 component,
                 condition,
+                category_hint: entry["c"].as_str().and_then(compact_category).map(str::to_owned),
                 risk_flags,
             }))
         })();
@@ -485,6 +490,9 @@ fn parse_findings(entries: &[Value]) -> (Vec<DefectFinding>, bool) {
                     && comparison_words(&old.condition) == comparison_words(&f.condition)
             }) {
                 existing.risk_flags.preserve_positive(&f.risk_flags);
+                if existing.category_hint != f.category_hint {
+                    partial = true;
+                }
             } else {
                 findings.push(f);
             }
@@ -492,7 +500,7 @@ fn parse_findings(entries: &[Value]) -> (Vec<DefectFinding>, bool) {
             partial = true;
         }
     }
-    (findings, partial || entries.len() > 3)
+    (findings, partial || entries.len() > MAX_COMPACT_FINDINGS)
 }
 
 fn compact_category(code: &str) -> Option<&'static str> {
@@ -749,15 +757,24 @@ fn compact_candidate(response: &Value) -> std::result::Result<CompactCandidate, 
         claimed.preserve_positive(&f.risk_flags);
         supported.preserve_positive(&evidence_risks(&f.component, &f.condition).0);
     }
-    let category_corrected = raw_category == "sanitation"
-        && sanitation_has_plumbing_defect(&findings);
-    let category = if category_corrected {
+    let original_category = compact_category(raw_category)
+        .filter(|c| *c != "Other or Uncertain")
+        .unwrap_or_else(|| category_from_evidence(&findings));
+    // Keep one backward-compatible primary category, plus advisory per-defect
+    // trade hints. Never let a sanitation label authorize mixed-trade repair.
+    let category = if raw_category == "sanitation" && sanitation_has_plumbing_defect(&findings) {
         "Plumbing and Water Damage"
+    } else if matches!(original_category, "Sanitation and Environmental" | "Building Fixtures and Equipment")
+        && findings.iter().any(|f| f.category_hint.as_deref().is_some_and(|c| c != original_category))
+    {
+        "Other or Uncertain"
     } else {
-        compact_category(raw_category)
-            .filter(|c| *c != "Other or Uncertain")
-            .unwrap_or_else(|| category_from_evidence(&findings))
+        original_category
     };
+    let category_corrected = category != original_category;
+    let finding_category_conflict = findings.iter().any(|f| {
+        f.category_hint.as_deref().is_some_and(|c| c != category)
+    });
     let conflict = matches!(raw_scope, "normal" | "unrelated" | "unclear")
         || matches!(raw_category, "none" | "unrelated" | "unclear");
     let scope = ScopeEvidence {
@@ -801,6 +818,7 @@ fn compact_candidate(response: &Value) -> std::result::Result<CompactCandidate, 
         audit["model_scope_label"] = value["s"].clone();
         audit["model_category_label"] = value["c"].clone();
         audit["category_conflict_corrected"] = json!(category_corrected);
+        audit["finding_category_conflict"] = json!(finding_category_conflict);
         audit["scope_conflict_corrected"] = json!(conflict);
         audit["partial_evidence"] = json!(partial);
     }
@@ -1626,8 +1644,11 @@ pub(crate) fn routine_task(a: &Value, reference: &Value) -> bool {
         || !ROUTINE_FLAGS.iter().all(|k| a["risk_flags"][*k] == false)
     { return false; }
     let Some(findings) = a["defect_findings"].as_array() else { return false };
-    // One small visible finding for the first POC, never a broad repair.
-    if findings.len() != 1 { return false; }
+    // Multiple distinct tasks are allowed only within the same bounded trade.
+    if findings.is_empty() || findings.len() > MAX_COMPACT_FINDINGS
+        || v["category_conflict_corrected"] == true || v["finding_category_conflict"] == true
+        || findings.iter().any(|f| f["category_hint"].as_str().is_some_and(|c| c != category))
+    { return false; }
     findings.iter().all(|f| {
         let (Some(p), Some(d)) = (f["component"].as_str(), f["condition"].as_str()) else { return false };
         let detail = format!("{p} {d}");
@@ -2119,6 +2140,23 @@ mod tests {
             let a = compact_candidate(&response(component, condition)).unwrap().assessment.unwrap();
             assert_eq!(a.category, "Sanitation and Environmental");
         }
+    }
+
+    #[test]
+    fn mixed_trade_findings_do_not_become_routine_cleaning() {
+        let response = json!({"message":{"content":json!({
+            "c":"sanitation","q":"High","e":[
+                {"p":"desk surface","d":"ordinary dust","c":"sanitation"},
+                {"p":"wall","d":"cracked plaster","c":"structural"},
+                {"p":"cabinet","d":"missing handle","c":"fixtures"}
+            ]
+        }).to_string()},"done_reason":"stop"});
+        let parsed = compact_candidate(&response).unwrap();
+        let a = parsed.assessment.unwrap();
+        assert_eq!(a.category, "Other or Uncertain");
+        assert!(a.needs_review);
+        assert_eq!(a.defect_findings.unwrap().len(), 3);
+        assert_eq!(a.risk_verification.unwrap()["finding_category_conflict"], true);
     }
 
     #[test]
