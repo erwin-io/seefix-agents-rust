@@ -40,6 +40,7 @@ pub(crate) fn plan(a: &Value, knowledge: &Value) -> Planning {
         || !matches!(a["recommended_urgency"].as_str(), Some("Low" | "Medium"))
         || !matches!(a["analysis_certainty"].as_str(), Some("Medium" | "High"))
         || a["category"] == "Other or Uncertain"
+        || knowledge["unmapped_categories"].as_array().is_some_and(|v| !v.is_empty())
         || a["risk_verification"]["finding_category_conflict"] == true
         || a["risk_verification"]["category_conflict_corrected"] == true
         || (a["needs_review"] == true && a["defect_findings"].as_array().is_some_and(|f| f.len() > 1))
@@ -205,6 +206,13 @@ mod tests {
         assert_eq!((p.labor_min, p.labor_max), (2.0, 7.0));
         assert_eq!(p.labor_basis, "category_actual_labor_history");
         assert_eq!(p.crew_basis, "provisional_crew_scheduling_allowance");
+    }
+    #[test]
+    fn unmapped_or_mixed_trades_require_inspection_not_repair_planning() {
+        let mut a = routine();
+        assert!(plan(&a, &json!({"category":{"DefaultMinHours":1,"DefaultMaxHours":2},"unmapped_categories":["Plumbing and Water Damage"]})).inspection_only);
+        a["risk_verification"] = json!({"finding_category_conflict":true});
+        assert!(plan(&a, &json!({"category":{"DefaultMinHours":1,"DefaultMaxHours":2}})).inspection_only);
     }
     #[test]
     fn absent_invalid_reference_or_low_confidence_still_has_labeled_reservation() {
