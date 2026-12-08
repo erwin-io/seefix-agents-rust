@@ -297,6 +297,7 @@ impl Worker {
         };
         Ok(json!({
             "work_order_id": id.to_string(), "visual_result": model.visual_result(), "model_response": model,
+            "original_defects": context["originalDefects"],
             "evidence_contract": {"version":"maintenance-visual-evidence-2", "completion_submitted_at":row["CompletionSubmittedAt"], "before_count":before.len(), "distinct_before_count":distinct_before_count, "after_count":after.len(), "distinct_after_count":distinct_after_count,"original_defect_count":defect_count,"reused_before_image":reused_before},
             "planned_vs_actual": {
                 "durationDays": compare("Duration days", "plannedDurationDays", "actualDurationDays"),
