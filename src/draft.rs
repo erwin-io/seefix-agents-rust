@@ -124,7 +124,11 @@ pub async fn generate(
     // draft from those findings instead of asking a text-only model to
     // reinterpret the scene and invent additional repairs or estimates.
     let planning = crate::report_planning::plan(a, knowledge);
-    let draft = grounded_draft(a, category, reference, &planning);
+    let mut draft = grounded_draft(a, category, reference, &planning);
+    if let Some(unmapped) = knowledge["unmapped_categories"].as_array().filter(|v| !v.is_empty()) {
+        let names = unmapped.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
+        draft.required_capability = format!("Verified skill mapping required for: {names}. Qualified inspection and human authorization required before repair.");
+    }
     let model_id = result["model_id"].as_str();
     eprintln!("SEEFIX report draft report_id={report} generation_mode=defect_grounded");
     let mut notes = Vec::new();
@@ -160,7 +164,9 @@ pub async fn generate(
         "laborEstimateBasis":planning.labor_basis,
         "manpowerEstimateBasis":planning.crew_basis,
         "durationEstimateBasis":planning.duration_basis,
-        "planningEstimate":planning
+        "planningEstimate":planning,
+        "inspectionOnly":planning.inspection_only,
+        "requiredCategories":knowledge["required_categories"],"unmappedCategories":knowledge["unmapped_categories"]
     });
     payload["knowledge"] = json!({
         "policyVersion":policy["policy_version"],
