@@ -140,7 +140,7 @@ impl EngineState {
             json!(started.elapsed().as_millis().min(i32::MAX as u128) as i32);
         let mut knowledge = Value::Null;
         if let Some(category) = result["assessment"]["category"].as_str() {
-            knowledge = self.knowledge(report, &bundle, category).await?;
+            knowledge = self.knowledge_for_assessment(report, &bundle, category, &result).await?;
             // Reference retrieval is optional and bounded. It does not change
             // visual evidence, scores, planning facts or executable policy.
             let observed = result["assessment"]["summary"].as_str().unwrap_or_default();
@@ -204,6 +204,45 @@ impl EngineState {
             result["processing_time_ms"],total_started.elapsed().as_millis(),result["policy"]["effective_urgency"],result["priority"]["total"],knowledge["recurrence_count"],result["assessment"]["field_safety_review_required"]
         );
         Ok((result, knowledge))
+    }
+
+    pub async fn knowledge_for_assessment(&self, id: Uuid, bundle: &Value, category: &str, result: &Value) -> Result<Value> {
+        let mut knowledge = self.knowledge(id, bundle, category).await?;
+        let mut categories = vec![category.to_owned()];
+        if let Some(findings) = result["assessment"]["defect_findings"].as_array() {
+            for finding in findings {
+                if let Some(hint) = finding["category_hint"].as_str() {
+                    if !categories.iter().any(|c| c == hint) {
+                        categories.push(hint.to_owned());
+                    }
+                }
+            }
+        }
+        categories.sort();
+        let rows: Vec<Value> = sqlx::query_scalar(r#"
+            SELECT to_jsonb(x) FROM (
+                SELECT s."Id" AS "SkillId", s."Name" AS "SkillName",
+                       max(csr."MinimumProficiencyLevel") AS "MinimumProficiencyLevel",
+                       bool_or(csr."IsRequired") AS "IsRequired", bool_or(csr."IsLeadSkill") AS "IsLeadSkill",
+                       string_agg(DISTINCT csr."Notes", '; ') AS "Notes"
+                FROM dbo."DamageCategories" d
+                JOIN dbo."CategorySkillRequirements" csr ON csr."CategoryId"=d."Id"
+                JOIN dbo."Skills" s ON s."Id"=csr."SkillId" AND s."IsActive"
+                WHERE d."IsActive" AND d."Name"=ANY($1::text[])
+                GROUP BY s."Id",s."Name"
+            ) x ORDER BY x."IsLeadSkill" DESC,x."IsRequired" DESC,x."SkillName""#)
+            .bind(&categories).fetch_all(&self.db).await?;
+        let mapped: Vec<String> = sqlx::query_scalar(r#"
+            SELECT DISTINCT d."Name" FROM dbo."DamageCategories" d
+            JOIN dbo."CategorySkillRequirements" csr ON csr."CategoryId"=d."Id" AND csr."IsLeadSkill"
+            JOIN dbo."Skills" s ON s."Id"=csr."SkillId" AND s."IsActive"
+            WHERE d."IsActive" AND d."Name"=ANY($1::text[])"#)
+            .bind(&categories).fetch_all(&self.db).await?;
+        let unmapped: Vec<&String> = categories.iter().filter(|c| !mapped.contains(c)).collect();
+        knowledge["skills"] = json!(rows);
+        knowledge["required_categories"] = json!(categories);
+        knowledge["unmapped_categories"] = json!(unmapped);
+        Ok(knowledge)
     }
 
     pub async fn knowledge(&self, id: Uuid, bundle: &Value, category: &str) -> Result<Value> {
