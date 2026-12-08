@@ -157,7 +157,7 @@ pub async fn generate(
         .as_str()
         .ok_or_else(unavailable)?;
     let knowledge = engine
-        .knowledge(id, &bundle, category)
+        .knowledge_for_assessment(id, &bundle, category, result)
         .await
         .map_err(|error| operation_error(&*error))?;
     draft::generate(engine, id, result, &knowledge, None)
@@ -280,7 +280,7 @@ impl Queue {
                     let result = &bundle["AssessmentJson"];
                     let category = result["assessment"]["category"].as_str().filter(|_| bundle["AgentStatus"] == "COMPLETED")
                         .ok_or("Completed Facility Issue assessment is unavailable.")?;
-                    let knowledge = engine.knowledge(job.report,&bundle,category).await?;
+                    let knowledge = engine.knowledge_for_assessment(job.report,&bundle,category,result).await?;
                     draft::generate(engine,job.report,result,&knowledge,Some((job.id,job.attempt))).await?;
                     finish_draft(engine,job,None).await?;
                 }
