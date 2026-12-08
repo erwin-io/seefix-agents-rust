@@ -15,8 +15,8 @@ const RECHECK: &str = include_str!("../sql/inspection_recheck.txt");
 const COMBINED: &str = include_str!("../sql/inspection_combined.txt");
 const MULTIPLE_PHOTOS: &str = "Assess every attached photo together; the first is the primary view. A visible issue in any photo can establish a maintenance issue. Classify the most safety-relevant issue, retain all relevant risk flags, and use photo numbers when useful. Clean or unrelated photos cannot negate a visible hazard.";
 pub const VERSION: &str = "facility-inspection-v19-category-evidence-summary";
-pub const SINGLE_PASS_VERSION: &str = "facility-inspection-v31-visible-fixture-defects";
-pub const CONTACT_SHEET_VERSION: &str = "facility-inspection-v31-contact-sheet-visible-fixture-defects";
+pub const SINGLE_PASS_VERSION: &str = "facility-inspection-v32-fixture-category-correction";
+pub const CONTACT_SHEET_VERSION: &str = "facility-inspection-v32-contact-sheet-fixture-category-correction";
 const DISPLAY_SUMMARY_MAX_CHARS: usize = 420;
 const COMPACT_OUTPUT_TOKENS: u32 = 224;
 const COMPACT_MULTI_PHOTO_TOKENS: u32 = 256;
@@ -638,6 +638,26 @@ fn category_from_evidence(findings: &[DefectFinding]) -> &'static str {
     }
 }
 
+// A plumbing fixture with an explicitly missing/broken functional part is
+// not a cleaning task. Use only model-recorded concrete visual findings,
+// never reporter text or the mere presence of a restroom fixture.
+fn sanitation_has_plumbing_defect(findings: &[DefectFinding]) -> bool {
+    static FIXTURE: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r"(?i)\b(?:toilet|urinal|cistern|flush valve|flush handle|faucet|tap|plumbing fixture)s?\b"
+    ).unwrap());
+    static DEFECT: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r"(?i)\b(?:(?:missing|broken|damaged|cracked|detached)\s+(?:(?:cistern|tank|flush)\s+)?(?:cover|lid|valve|handle|fitting|pipe|cistern|toilet|urinal)|(?:cover|lid|valve|handle|fitting|pipe|cistern|toilet|urinal)\s+(?:(?:is|are)\s+)?(?:missing|broken|damaged|cracked|detached|absent)|(?:without\s+(?:its|a|the)\s+(?:cover|lid))|(?:leaking|water dripping))\b"
+    ).unwrap());
+    static NEGATIVE: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r"(?i)\b(?:no|not|never|possibly|maybe|might|could|uncertain|appears|seems)\b"
+    ).unwrap());
+    findings.iter().any(|f| {
+        FIXTURE.is_match(&f.component)
+            && DEFECT.is_match(&f.condition)
+            && !NEGATIVE.is_match(&f.condition)
+    })
+}
+
 fn complete_model_json(raw: &str) -> Option<Value> {
     let raw = raw.trim();
     let body = if raw.starts_with("```") {
@@ -729,9 +749,15 @@ fn compact_candidate(response: &Value) -> std::result::Result<CompactCandidate, 
         claimed.preserve_positive(&f.risk_flags);
         supported.preserve_positive(&evidence_risks(&f.component, &f.condition).0);
     }
-    let category = compact_category(raw_category)
-        .filter(|c| *c != "Other or Uncertain")
-        .unwrap_or_else(|| category_from_evidence(&findings));
+    let category_corrected = raw_category == "sanitation"
+        && sanitation_has_plumbing_defect(&findings);
+    let category = if category_corrected {
+        "Plumbing and Water Damage"
+    } else {
+        compact_category(raw_category)
+            .filter(|c| *c != "Other or Uncertain")
+            .unwrap_or_else(|| category_from_evidence(&findings))
+    };
     let conflict = matches!(raw_scope, "normal" | "unrelated" | "unclear")
         || matches!(raw_category, "none" | "unrelated" | "unclear");
     let scope = ScopeEvidence {
@@ -774,6 +800,7 @@ fn compact_candidate(response: &Value) -> std::result::Result<CompactCandidate, 
     if let Some(audit) = assessment.risk_verification.as_mut() {
         audit["model_scope_label"] = value["s"].clone();
         audit["model_category_label"] = value["c"].clone();
+        audit["category_conflict_corrected"] = json!(category_corrected);
         audit["scope_conflict_corrected"] = json!(conflict);
         audit["partial_evidence"] = json!(partial);
     }
@@ -1388,7 +1415,7 @@ pub async fn infer_with_overview(
     };
     if single_pass {
         let mut compact_messages = overview_messages(COMBINED, true);
-        compact_messages[0]["content"]=json!("Inspect the entire scene and all panels. Prioritize concrete observations of access obstruction and serious damage, then minor defects. Return only requested JSON; never certify safety.");
+        compact_messages[0]["content"]=json!("Inspect the entire scene and all panels. Prioritize concrete observations of access obstruction and serious damage, then minor defects. Classify missing or broken toilet, urinal, cistern or flush parts as plumbing/water, damaged walls or floors as structural/surface, and ordinary dirt or litter as sanitation. A restroom is not a sanitation defect merely because it is a restroom. Record separate visible defects without repeating the component name or inventing hidden malfunctions. Return only requested JSON; never certify safety.");
         let budget = if images.len() > 1 {
             COMPACT_MULTI_PHOTO_TOKENS
         } else {
@@ -2065,6 +2092,32 @@ mod tests {
         assert_eq!(result["assessment"]["defect_findings"].as_array().unwrap().len(), 3);
         for intact in ["white cistern lid visible", "intact toilet", "no visible damage"] {
             assert!(!describes_defect(intact), "{intact}");
+        }
+    }
+
+    #[test]
+    fn sanitation_label_cannot_turn_visible_plumbing_damage_into_cleaning() {
+        let response = |component: &str, condition: &str| json!({"message":{"content":json!({
+            "c":"sanitation","q":"Medium","e":[{"p":component,"d":condition}]
+        }).to_string()},"done_reason":"stop"});
+        for (component, condition) in [
+            ("a toilet mounted on a wall", "a toilet is mounted on a wall with a visible hole in the wall and a missing cover"),
+            ("toilet cistern", "lid is absent"),
+            ("urinal", "broken flush valve"),
+        ] {
+            let a = compact_candidate(&response(component, condition)).unwrap().assessment.unwrap();
+            assert_eq!(a.category, "Plumbing and Water Damage");
+            assert!(a.needs_review);
+            assert!(!a.risk_flags.active_flooding);
+            assert_eq!(a.risk_verification.unwrap()["category_conflict_corrected"], true);
+        }
+        for (component, condition) in [
+            ("toilet", "ordinary dirt on the surface"),
+            ("toilet cistern", "dust but no missing cover"),
+            ("tabletop", "litter beside a missing cover"),
+        ] {
+            let a = compact_candidate(&response(component, condition)).unwrap().assessment.unwrap();
+            assert_eq!(a.category, "Sanitation and Environmental");
         }
     }
 
