@@ -420,15 +420,16 @@ impl EngineState {
         // A previously insufficient image can become an assessed facility issue.
         // Persist the first missing draft job in the same transaction as the
         // reassessment, so a crash cannot leave the report waiting forever.
-        // Keep existing drafts and human decisions untouched. The active-job
-        // unique index makes concurrent/manual requests idempotent.
+        // Refresh only agent-generated drafts; never replace a human-authored
+        // request or decision. The active-job index prevents duplicate jobs.
         if reassessment.is_some() && result["scope_validation"]["decision"] == "Facility Issue"
             && !result["assessment"].is_null()
         {
             sqlx::query(r#"INSERT INTO "dbo"."MaintenanceRequestDraftJobs" ("ReportId","Status")
                 SELECT $1,'PENDING'
                 WHERE "dbo"."IsReportReassessable"($1)
-                  AND NOT EXISTS (SELECT 1 FROM "dbo"."MaintenanceRequests" WHERE "ReportId"=$1)
+                  AND NOT EXISTS (SELECT 1 FROM "dbo"."MaintenanceRequests" WHERE "ReportId"=$1
+                      AND ("Status"<>'DRAFT' OR "AgentGenerated" IS DISTINCT FROM true))
                 ON CONFLICT DO NOTHING"#)
                 .bind(id)
                 .execute(&mut *tx)
