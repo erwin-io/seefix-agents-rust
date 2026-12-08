@@ -194,11 +194,11 @@ async fn reporter_fast_path_sends_each_photo_once_and_treats_caption_as_data() {
                 body["messages"][1]["images"],
                 json!(["photo1", "photo2", "photo3"])
             );
-            assert_eq!(body["options"]["num_predict"], 256);
+            assert_eq!(body["options"]["num_predict"], 320);
             assert_eq!(body["format"]["required"], json!(["e", "c", "q"]));
             assert_eq!(
                 body["format"]["properties"]["e"]["items"]["required"],
-                json!(["p", "d"])
+                json!(["p", "d", "c"])
             );
             assert!(body["format"]["properties"]["u"].is_null());
             let prompt = body["messages"][1]["content"].as_str().unwrap();
@@ -339,7 +339,7 @@ async fn reporter_contact_sheet_uses_one_visual_input_and_keeps_risks() {
                 body["messages"][1]["images"],
                 json!(["contact-sheet-fixture"])
             );
-            assert_eq!(body["options"]["num_predict"], 256);
+            assert_eq!(body["options"]["num_predict"], 320);
             let prompt = body["messages"][1]["content"].as_str().unwrap();
             assert!(prompt.contains("3 distinct original photos"));
             assert!(prompt.contains("Inspect every numbered panel"));
@@ -1039,7 +1039,7 @@ async fn generated_multi_photo_batches_and_overlapping_jobs_preserve_hazard_evid
             assert!(image::load_from_memory(&decoded).is_ok());
             let prompt = body["messages"][1]["content"].as_str().unwrap();
             assert!(prompt.contains("Inspect every numbered panel"));
-            assert_eq!(body["options"]["num_predict"], 256);
+            assert_eq!(body["options"]["num_predict"], 320);
             tokio::time::sleep(Duration::from_millis(15)).await;
             active.fetch_sub(1, Ordering::SeqCst);
             Json(json!({"done_reason":"stop","message":{"content":json!({
