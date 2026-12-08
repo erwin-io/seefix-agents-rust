@@ -4,6 +4,13 @@ use std::sync::LazyLock;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct DefectComparison {
+    pub id: usize,
+    pub outcome: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Model {
     pub visible_issue_improved: bool,
     // Missing in older results: never infer disappearance from improvement alone.
@@ -15,6 +22,8 @@ pub struct Model {
     pub summary: String,
     #[serde(default)]
     pub observed_changes: Vec<String>,
+    #[serde(default)]
+    pub defect_comparisons: Vec<DefectComparison>,
     #[serde(default)]
     pub limitations: Vec<String>,
     pub needs_maintenance_supervisor_review: bool,
@@ -101,6 +110,7 @@ impl Model {
         (5..=500).contains(&self.summary.chars().count())
             && self.observed_changes.len() <= 8
             && self.limitations.len() <= 8
+            && self.defect_comparisons.len() <= 4
     }
 
     pub fn enforce_human_authority(mut self) -> Self {
@@ -162,6 +172,35 @@ impl Model {
         self
     }
 
+    /// An aggregate improvement cannot establish that every original defect
+    /// disappeared. The original IDs are assigned by Rust, not the model.
+    pub fn enforce_defect_coverage(mut self, count: usize, reused_before: bool) -> Self {
+        let covered = count > 0 && self.defect_comparisons.len() == count
+            && (1..=count).all(|id| self.defect_comparisons.iter().filter(|d| d.id == id).count() == 1)
+            && self.defect_comparisons.iter().all(|d| matches!(d.outcome.as_str(), "not_visible" | "improved" | "remains" | "unverifiable"));
+        if covered {
+            if self.defect_comparisons.iter().any(|d| d.outcome == "remains") {
+                self.visible_issue_still_present = true;
+            }
+            if self.defect_comparisons.iter().any(|d| d.outcome == "improved" || d.outcome == "remains") {
+                self.visible_issue_no_longer_observed = false;
+            }
+        }
+        if !covered || reused_before || self.defect_comparisons.iter().any(|d| d.outcome == "unverifiable") {
+            self.insufficient_completion_image = true;
+            self.visible_issue_no_longer_observed = false;
+            self.limitations.truncate(6);
+            self.limitations.push(if reused_before {
+                "An original image was reused as completion evidence; a new comparable view is required."
+            } else {
+                "Not every recorded original defect has a distinct, verifiable completion comparison."
+            }.to_owned());
+            self.limitations.push(LIMITATION.to_owned());
+        }
+        self.needs_maintenance_supervisor_review = true;
+        self
+    }
+
     pub fn visual_result(&self) -> &'static str {
         if self.insufficient_completion_image {
             "INSUFFICIENT_IMAGE"
@@ -193,6 +232,7 @@ mod tests {
             observed_changes: vec!["The original defect appears improved".into(),
                 "The original defect with a visible".into()],
             limitations: vec![],
+            defect_comparisons: vec![],
             needs_maintenance_supervisor_review: false,
         }.enforce_human_authority();
         assert_eq!(model.visual_result(), "INSUFFICIENT_IMAGE");
@@ -202,6 +242,24 @@ mod tests {
         assert_eq!(model.summary, format!("The wall surface appears improved. {REVIEW}"));
         assert_eq!(model.observed_changes, vec!["The original defect appears improved"]);
         assert!(model.limitations.iter().any(|s| s.contains("narrative was incomplete")));
+    }
+
+    #[test]
+    fn incomplete_and_reused_defect_evidence_cannot_claim_disappearance() {
+        let model = || Model {
+            visible_issue_improved: true, visible_issue_no_longer_observed: true,
+            visible_issue_still_present: false, insufficient_completion_image: false,
+            additional_visible_concern: false, summary: "The visible condition improved.".into(),
+            observed_changes: vec![], limitations: vec![], needs_maintenance_supervisor_review: true,
+            defect_comparisons: vec![DefectComparison {id: 1, outcome: "not_visible".into()}],
+        };
+        assert_eq!(model().enforce_defect_coverage(2, false).visual_result(), "INSUFFICIENT_IMAGE");
+        assert_eq!(model().enforce_defect_coverage(1, true).visual_result(), "INSUFFICIENT_IMAGE");
+        let mut m = model();
+        m.defect_comparisons.push(DefectComparison {id: 2, outcome: "remains".into()});
+        let m = m.enforce_defect_coverage(2, false);
+        assert_eq!(m.visual_result(), "ISSUE_STILL_VISIBLE");
+        assert!(!m.visible_issue_no_longer_observed);
     }
 
     #[test]
@@ -215,6 +273,7 @@ mod tests {
             summary: "The repair is complete and properly installed.".to_owned(),
             observed_changes: vec!["The work is complete".to_owned()],
             limitations: vec!["Limited detail".to_owned(); 8],
+            defect_comparisons: vec![],
             needs_maintenance_supervisor_review: false,
         }
         .enforce_human_authority();
