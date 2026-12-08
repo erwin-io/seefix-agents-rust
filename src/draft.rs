@@ -8,7 +8,7 @@ use sqlx::Row;
 use std::collections::HashSet;
 use uuid::Uuid;
 
-const VERSION: &str = "maintenance-request-v5-routine-poc-grounded";
+const VERSION: &str = "maintenance-request-v6-multi-trade-inspection";
 
 #[derive(Serialize)]
 struct Draft {
@@ -365,7 +365,9 @@ fn grounded_draft(
         } else {
             "Inspect the reported loose or missing non-load-bearing furniture handle, knob, screw or fastener and adjust or replace only that small fitting if safe."
         };
-        format!("{task} Visible finding: {}. Stop and request review if the actual condition, scope, resources or safety needs differ.", facts.join("; "))
+        format!("{task} Visible findings: {}. Stop and request review if the actual condition, scope, resources or safety needs differ.", facts.join("; "))
+    } else if planning.inspection_only && !facts.is_empty() {
+        format!("Qualified inspection only: {}. Establish actual defect scope, required trades, site safety and repair authorization. Do not perform corrective work under this inspection allowance. Document findings for Maintenance Office review.", facts.join("; "))
     } else if facts.is_empty() {
         "Inspect the reported facility concern and establish a verified defect scope before proposing repair. No specific component is confirmed for repair by the available observations.".to_owned()
     } else {
@@ -374,8 +376,8 @@ fn grounded_draft(
     scope.push_str(" ");
     scope.push_str(planning.note());
     Draft {
-        required_service: if bounded_routine { text("DefaultRequiredService").expect("routine category service is required") } else { primary.map(|fact|format!("Inspection and corrective maintenance of reported defect — {fact}.")).unwrap_or_else(||format!("Qualified inspection of reported {category} concern; confirm corrective scope.")) },
-        required_capability: text("DefaultRequiredCapability").unwrap_or_else(||format!("Qualified maintenance capability for {category}, including inspection and authorized corrective work.")),
+        required_service: if bounded_routine { text("DefaultRequiredService").expect("routine category service is required") } else if planning.inspection_only { primary.map(|fact|format!("Qualified inspection only — {fact}.")).unwrap_or_else(||format!("Qualified inspection of reported {category} concern; confirm corrective scope.")) } else { primary.map(|fact|format!("Inspection and corrective maintenance of reported defect — {fact}.")).unwrap_or_else(||format!("Qualified inspection of reported {category} concern; confirm corrective scope.")) },
+        required_capability: if planning.inspection_only { format!("Qualified inspection for {category}; Maintenance Office must verify all affected trades before repair.") } else { text("DefaultRequiredCapability").unwrap_or_else(||format!("Qualified maintenance capability for {category}, including inspection and authorized corrective work.")) },
         scope_of_work: scope,
         safety_requirements: Some(safety),
         estimated_manpower_min: Some(planning.crew_min),
