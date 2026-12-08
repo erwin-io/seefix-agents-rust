@@ -19,7 +19,7 @@ pub(crate) struct Planning {
 impl Planning {
     pub fn note(&self) -> &'static str {
         if self.crew_basis == "bounded_routine_poc_allowance" {
-            "One-person scheduling allowance for the single supported routine task only; not a measured repair estimate or safe staffing certification. Stop and request review if actual work requires more time, people, equipment or safety controls."
+            "One-person scheduling allowance for the bounded supported routine tasks only; not a measured repair estimate or safe staffing certification. Stop and request review if actual work requires more time, people, equipment or safety controls."
         } else if self.inspection_only {
             "Estimates are an initial inspection/coordination planning allowance only, not a repair estimate, safe staffing minimum, or authorization to enter the hazard area. Confirm actual repair hours, crew, qualifications and schedule after field inspection; do not delay urgent safety response."
         } else {
@@ -40,6 +40,9 @@ pub(crate) fn plan(a: &Value, knowledge: &Value) -> Planning {
         || !matches!(a["recommended_urgency"].as_str(), Some("Low" | "Medium"))
         || !matches!(a["analysis_certainty"].as_str(), Some("Medium" | "High"))
         || a["category"] == "Other or Uncertain"
+        || a["risk_verification"]["finding_category_conflict"] == true
+        || a["risk_verification"]["category_conflict_corrected"] == true
+        || (a["needs_review"] == true && a["defect_findings"].as_array().is_some_and(|f| f.len() > 1))
         || [
             "immediate_danger",
             "structural_instability_indicator",
@@ -67,14 +70,14 @@ pub(crate) fn plan(a: &Value, knowledge: &Value) -> Planning {
             inspection_only: true,
         };
     }
-    // Do not reuse broad category crew history as a requirement for a single
-    // narrow routine task. A one-person allowance is an explicit limited
-    // scope, not a reduced estimate for a larger repair.
+    // Use a bounded per-finding scheduling allowance for supported routine
+    // work only. Do not treat it as a measured estimate for larger repairs.
     if a["routine_candidate"] == true && a["needs_review"] == false
         && crate::inspection::routine_task(a, &knowledge["category"]) {
+        let count = a["defect_findings"].as_array().map_or(1, Vec::len) as f64;
         return Planning {
-            labor_min: 0.25,
-            labor_max: 1.0,
+            labor_min: 0.25 * count,
+            labor_max: count,
             crew_min: 1,
             crew_max: 1,
             duration_min: None,
