@@ -963,11 +963,14 @@ fn evidence_risks(component: &str, condition: &str) -> (Flags, bool) {
     let support_review = protective
         && positive(&[
             "crack", "chip", "separat", "spall", "loose", "detach", "displac", "broken", "corrod",
-            "rust", "deform", "bent", "lean", "sag", "collapse",
+            "rust", "deform", "bent", "lean", "sag", "collapse", "failed", "failure",
         ]);
     let actual_displacement = positive(&[
         "collapsed",
         "displaced",
+        "displacement",
+        "failed support",
+        "support failure",
         "buckled",
         "sagging",
         "deformed",
