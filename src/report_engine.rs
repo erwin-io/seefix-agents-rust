@@ -417,6 +417,23 @@ impl EngineState {
                 .bind(json!({"reportNo":number,"status":"ASSESSED","deduplicationKey":key})).bind(completed).bind(key)
                 .execute(&mut *tx).await?;
         }
+        // A previously insufficient image can become an assessed facility issue.
+        // Persist the first missing draft job in the same transaction as the
+        // reassessment, so a crash cannot leave the report waiting forever.
+        // Keep existing drafts and human decisions untouched. The active-job
+        // unique index makes concurrent/manual requests idempotent.
+        if reassessment.is_some() && result["scope_validation"]["decision"] == "Facility Issue"
+            && !result["assessment"].is_null()
+        {
+            sqlx::query(r#"INSERT INTO "dbo"."MaintenanceRequestDraftJobs" ("ReportId","Status")
+                SELECT $1,'PENDING'
+                WHERE "dbo"."IsReportReassessable"($1)
+                  AND NOT EXISTS (SELECT 1 FROM "dbo"."MaintenanceRequests" WHERE "ReportId"=$1)
+                ON CONFLICT DO NOTHING"#)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         eprintln!(
             "SEEFIX report persisted report_id={id} persistence_ms={}",
